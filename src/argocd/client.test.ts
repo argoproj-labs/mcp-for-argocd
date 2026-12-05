@@ -40,6 +40,7 @@ test('listApplications requests only the needed fields', async () => {
   assert.equal(
     urls[0].searchParams.get('fields'),
     [
+      'metadata.resourceVersion',
       'items.metadata.name',
       'items.metadata.namespace',
       'items.metadata.labels',
@@ -80,4 +81,32 @@ test('listApplications strips and paginates a full-object response', async () =>
     returnedItems: 2,
     hasMore: false
   });
+});
+
+test('listApplications omits null labels and keeps only repoURL per multi-source entry', async () => {
+  const multi = makeApp('m');
+  stubFetch({
+    items: [
+      {
+        ...multi,
+        metadata: { ...multi.metadata, labels: null },
+        spec: {
+          project: 'default',
+          sources: [
+            { repoURL: 'r1', helm: { values: 'big' } },
+            { repoURL: 'r2', ref: 'values' }
+          ],
+          destination: { server: 's' }
+        }
+      },
+      makeApp('single')
+    ]
+  });
+  const { items } = await new ArgoCDClient(BASE_URL, 'token').listApplications();
+  const [m, single] = JSON.parse(JSON.stringify(items));
+
+  assert.equal('labels' in m.metadata, false);
+  assert.deepEqual(m.spec.sources, [{ repoURL: 'r1' }, { repoURL: 'r2' }]);
+  assert.equal('sources' in single.spec, false);
+  assert.deepEqual(single.metadata.labels, { a: 'b' });
 });

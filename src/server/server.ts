@@ -68,7 +68,7 @@ export class Server extends McpServer {
     // Always register read/query tools
     this.addJsonOutputTool(
       'list_applications',
-      'list_applications returns list of applications',
+      'list_applications returns list of applications. Multi-source apps list only the repoURL of each spec.sources entry. status.sync.revision may be missing (Argo CD 2.6 to 3.4) or empty (multi-source apps); call get_application for the resolved revisions.',
       {
         search: z
           .string()
