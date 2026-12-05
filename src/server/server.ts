@@ -415,6 +415,18 @@ export class Server extends McpServer {
       );
     }
 
+    // Refuse a base URL that carries userinfo (https://user:password@host).
+    // fetch cannot send to such a URL, and normalization drops the userinfo:
+    // a client built from it would be cached under the same key as the clean
+    // URL and break every later call to that instance. The message does not
+    // repeat the URL, since the userinfo may be a real credential.
+    if (hasUserinfo(baseUrl)) {
+      throw new Error(
+        'Invalid ArgoCD base URL: it must not contain credentials (user:password@host). ' +
+          'Pass the URL without them; the API token is configured on the server.'
+      );
+    }
+
     // Resolve the token for this base URL. The default (session) token is bound
     // to the default base URL ONLY: it must never be paired with a caller-
     // supplied base URL, or an attacker (or prompt-injected model) could set
@@ -487,6 +499,15 @@ export class Server extends McpServer {
     });
   }
 }
+
+const hasUserinfo = (baseUrl: string): boolean => {
+  try {
+    const { username, password } = new URL(baseUrl.trim());
+    return username !== '' || password !== '';
+  } catch {
+    return false;
+  }
+};
 
 export const createServer = (serverInfo: ServerInfo) => {
   return new Server(serverInfo);

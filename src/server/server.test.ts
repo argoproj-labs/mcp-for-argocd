@@ -342,3 +342,35 @@ test('a tool call fails with the auth error when ArgoCD rejects a static token',
     }
   );
 });
+
+test('a base URL with userinfo is rejected and does not break later calls to the same instance', async () => {
+  // Userinfo is not part of the normalized base URL, so a client built from
+  // such a URL would be cached under the clean URL's key and then be handed to
+  // every later call for that instance, where fetch refuses it each time.
+  const registry = new TokenRegistry([{ baseUrl: OTHER_BASE_URL, token: 'registered-token' }]);
+  const server = createServer({
+    argocdBaseUrl: DEFAULT_BASE_URL,
+    argocdApiToken: DEFAULT_TOKEN,
+    tokenRegistry: registry
+  });
+  const withUserinfo = OTHER_BASE_URL.replace('https://', 'https://someuser:somepassword@');
+
+  await withFetch(
+    () => json(200, { items: [] }),
+    async (calls) => {
+      const rejected = await callTool(server, 'list_applications', { argocdBaseUrl: withUserinfo });
+
+      assert.equal(rejected.isError, true);
+      assert.match(textOf(rejected), /must not contain credentials/);
+      assert.ok(!textOf(rejected).includes('somepassword'));
+      assert.equal(calls(), 0, 'nothing is sent for the rejected URL');
+
+      const accepted = await callTool(server, 'list_applications', {
+        argocdBaseUrl: OTHER_BASE_URL
+      });
+
+      assert.equal(accepted.isError, false, textOf(accepted));
+      assert.equal(calls(), 1);
+    }
+  );
+});
