@@ -204,7 +204,7 @@ The file contains a JSON array mapping a base URL to the credential that should 
 
 ##### Dynamic tokens — `tokenCommand` (SSO, GCP IAP, Vault, …)
 
-A static `token` only works for long-lived ArgoCD API tokens. When the bearer token ArgoCD (or a proxy in front of it) expects is short-lived — a GCP Identity-Aware Proxy identity token, an SSO session token, a Vault lease — give the entry a `tokenCommand` instead. The server runs the command, uses its **trimmed stdout** as the bearer token, caches it, and runs the command again when the cache expires or ArgoCD rejects the token.
+A static `token` only works for long-lived ArgoCD API tokens. When the bearer token ArgoCD (or a proxy in front of it) expects is short-lived — a GCP Identity-Aware Proxy identity token, an SSO session token, a Vault lease — give the entry a `tokenCommand` instead. The server runs the command, uses its **trimmed stdout** as the bearer token, caches it, and runs the command again when the cache expires or ArgoCD rejects the token. The command must print the token and nothing else.
 
 | Field | Type | Description |
 |---|---|---|
@@ -218,8 +218,10 @@ How it behaves:
 
 - **No shell.** The array is passed straight to the OS (`execFile`), so arguments are never interpreted by a shell — the same model as `kubectl` exec credential plugins. If you need shell features, point `tokenCommand` at a script.
 - **Cached and coalesced.** One token per entry is cached for `tokenTTLSeconds`; concurrent tool calls that miss the cache share a single execution, so a burst of calls spawns one process.
-- **Refreshed on rejection.** If ArgoCD answers `401` the cached token is discarded, the command is run again and the request is retried once. This is what makes an expired session self-heal without restarting the server.
-- **Fails closed.** Empty stdout, a non-zero exit, a spawn failure or a timeout all fail the tool call with an error that names the executable and includes the last lines of **stderr** (where helpers print hints like "run `… login` first"); stdout is never echoed, since that is where the token would be.
+- **Refreshed on rejection.** If ArgoCD answers `401` the rejected token is discarded, the command is run again and the request is retried once. This is what makes an expired session self-heal without restarting the server. If the retry is answered `401` as well, the tool call fails with that error.
+- **Fails closed.** Empty stdout, stdout that is not a single token (more than one line, or whitespace inside it), a non-zero exit, a spawn failure or a timeout all fail the tool call.
+- **Output stays out of tool results.** The error returned to the caller names the executable and how it ended (exit code, signal or timeout) and nothing the command printed: stdout is where the token would be, and stderr can carry credentials too. The command's **stderr** (where helpers print hints like "run `… login` first") is written to the server log instead.
+- **Hard timeout.** A command still running after `tokenCommandTimeoutSeconds` is killed (`SIGKILL`) and the tool call fails at that point, so a stuck helper cannot hold up tool calls.
 - **Provider-agnostic.** Anything that prints a token to stdout works: `gcloud`, `aws`, `az`, `vault`, `argocd`, or your own script. The server has no cloud-specific dependencies.
 
 **GCP Identity-Aware Proxy.** IAP requires an OIDC identity token for the IAP OAuth client as the audience; it expires after about an hour:
@@ -233,6 +235,8 @@ How it behaves:
 ]
 ```
 
+> **One token per instance.** The server sends a single bearer token, in the `Authorization` header, so this covers setups where the IAP identity token is the only credential the request needs. If ArgoCD also requires its own token in `Authorization`, IAP has to be given its token in [`Proxy-Authorization`](https://docs.cloud.google.com/iap/docs/authentication-howto#authenticate_from_proxy-authorization_header) instead; the server cannot send that second header, so that combination is not supported.
+
 **ArgoCD SSO (Dex / OIDC) via the `argocd` CLI.** After `argocd login <host> --sso`, the CLI keeps the session's `auth-token` (and, when the identity provider issues one, a `refresh-token`) in its config file (`~/.config/argocd/config`), and transparently refreshes the `auth-token` whenever a CLI command runs. A small helper that runs any cheap CLI command and then prints the current token therefore gives you an automatically renewed SSO session under your own identity, with no shared service-account token:
 
 ```bash
@@ -241,8 +245,8 @@ How it behaves:
 # CLI refresh it first. Usage: argocd-sso-token <context>  (needs argocd + yq)
 set -euo pipefail
 ctx="$1"
-cfg="${ARGOCD_CONFIG:-$HOME/.config/argocd/config}"
-argocd account get-user-info --argocd-context "$ctx" >/dev/null
+cfg="${ARGOCD_CONFIG:-${ARGOCD_CONFIG_DIR:-$HOME/.config/argocd}/config}"
+argocd account get-user-info --config "$cfg" --argocd-context "$ctx" >/dev/null
 user="$(yq -r ".contexts[] | select(.name == \"$ctx\") | .user" "$cfg")"
 yq -r ".users[] | select(.name == \"$user\") | .\"auth-token\"" "$cfg"
 ```
@@ -258,7 +262,7 @@ yq -r ".users[] | select(.name == \"$user\") | .\"auth-token\"" "$cfg"
 ]
 ```
 
-When the refresh token itself has expired (or the provider does not issue one) the helper exits non-zero with the CLI's own message (e.g. `Refresh token is invalid…`), which surfaces verbatim in the tool error; run `argocd login … --sso` again and the next call picks the new session up without restarting the server.
+When the refresh token itself has expired (or the provider does not issue one) the helper exits non-zero and the tool call fails; the CLI's own message (e.g. `Refresh token is invalid…`) is in the server log. Run `argocd login … --sso` again and the next call picks the new session up without restarting the server.
 
 > `tokenTTLSeconds` and `tokenCommandTimeoutSeconds` are only valid together with `tokenCommand`; setting them on a static `token` entry is rejected at startup so a token you expected to be refreshed is never silently left static.
 
