@@ -224,7 +224,7 @@ test('a failing tokenCommand surfaces as a tool error naming the command, not a 
       tokenCommand: [
         process.execPath,
         '-e',
-        `process.stderr.write('run login first'); process.exit(2)`
+        `process.stderr.write('password=hunter2'); process.exit(2)`
       ]
     }
   ]);
@@ -238,5 +238,107 @@ test('a failing tokenCommand surfaces as a tool error naming the command, not a 
 
   assert.equal(result.isError, true);
   assert.match(textOf(result), /exited with code 2/);
-  assert.match(textOf(result), /run login first/);
+  // The tool result goes to the caller (and into model context): the command's
+  // stderr stays in the server log.
+  assert.ok(!textOf(result).includes('hunter2'));
+});
+
+// --- Tool calls against a fake ArgoCD ------------------------------------
+
+// Run `fn` with global fetch replaced by `fake`, counting the calls it gets.
+const withFetch = async <T>(
+  fake: (url: string, init?: RequestInit) => Response,
+  fn: (calls: () => number) => Promise<T>
+): Promise<T> => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls += 1;
+    // Constructing the Request applies fetch's own validation of the URL and
+    // headers, so an input the real fetch would refuse is refused here too.
+    new Request(input, init);
+    return fake(String(input), init);
+  }) as typeof fetch;
+  try {
+    return await fn(() => calls);
+  } finally {
+    globalThis.fetch = original;
+  }
+};
+
+const json = (status: number, body: unknown): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+test('a tokenCommand that prints more than a token fails the call without echoing its output', async () => {
+  // Sent as a header, this output is refused by fetch with an error that quotes
+  // the whole value. It must be stopped before it gets that far.
+  const registry = new TokenRegistry([
+    {
+      baseUrl: OTHER_BASE_URL,
+      tokenCommand: commandPrinting('Refreshing session...\nleaked-secret\n')
+    }
+  ]);
+  const server = createServer({
+    argocdBaseUrl: DEFAULT_BASE_URL,
+    argocdApiToken: DEFAULT_TOKEN,
+    tokenRegistry: registry
+  });
+
+  await withFetch(
+    () => json(200, { items: [] }),
+    async (calls) => {
+      const result = await callTool(server, 'list_applications', { argocdBaseUrl: OTHER_BASE_URL });
+
+      assert.equal(result.isError, true);
+      assert.match(textOf(result), /not a single token/);
+      assert.ok(!textOf(result).includes('leaked-secret'));
+      assert.equal(calls(), 0, 'nothing is sent');
+    }
+  );
+});
+
+test('a tool call fails with the auth error when ArgoCD still answers 401 after a refresh', async () => {
+  // list_applications only reads the response body, so a 401 passed through
+  // as a response would come back as a successful, empty list.
+  const registry = new TokenRegistry([
+    { baseUrl: OTHER_BASE_URL, tokenCommand: commandPrinting('command-token') }
+  ]);
+  const server = createServer({
+    argocdBaseUrl: DEFAULT_BASE_URL,
+    argocdApiToken: DEFAULT_TOKEN,
+    tokenRegistry: registry
+  });
+
+  await withFetch(
+    () => json(401, { error: 'invalid session', code: 16 }),
+    async (calls) => {
+      const result = await callTool(server, 'list_applications', { argocdBaseUrl: OTHER_BASE_URL });
+
+      assert.equal(result.isError, true);
+      assert.match(textOf(result), /401 Unauthorized/);
+      assert.match(textOf(result), /after being refreshed/);
+      assert.ok(!textOf(result).includes('command-token'));
+      assert.equal(calls(), 2, 'sent once, then once more with the refreshed token');
+    }
+  );
+});
+
+test('a tool call fails with the auth error when ArgoCD rejects a static token', async () => {
+  const server = createServer({
+    argocdBaseUrl: DEFAULT_BASE_URL,
+    argocdApiToken: DEFAULT_TOKEN,
+    tokenRegistry: new TokenRegistry()
+  });
+
+  await withFetch(
+    () => json(401, { error: 'invalid session', code: 16 }),
+    async (calls) => {
+      const result = await callTool(server, 'list_applications', {});
+
+      assert.equal(result.isError, true);
+      assert.match(textOf(result), /401 Unauthorized/);
+      assert.ok(!textOf(result).includes(DEFAULT_TOKEN));
+      assert.equal(calls(), 1);
+    }
+  );
 });

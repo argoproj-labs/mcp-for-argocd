@@ -20,25 +20,47 @@ export class HttpClient {
   // Send a request with the bearer token resolved from the provider at call
   // time, so a long-lived client always carries the provider's current token.
   //
-  // If ArgoCD rejects the token (401) and the provider can produce a fresh one,
-  // the cached token is dropped and the request is sent once more. A 401 means
-  // the request was rejected before being acted on, so the retry is safe for
-  // mutating requests too. A second 401 is returned to the caller as-is.
+  // If ArgoCD rejects the token (401) and the provider can produce a different
+  // one, the request is sent once more with it. A 401 means the request was
+  // rejected before being acted on, so the retry is safe for mutating requests
+  // too.
+  //
+  // A 401 that is still standing after that (or straight away, for a token
+  // that cannot be refreshed) fails the request. It is never handed back as a
+  // response: callers read the body they expect and would turn ArgoCD's error
+  // object into an empty but successful result.
   private async fetchWithAuth(url: URL, init?: RequestInit): Promise<Response> {
-    const send = async () =>
+    const send = (token: string) =>
       fetch(url, {
         ...init,
         headers: {
           ...init?.headers,
-          Authorization: `Bearer ${await this.tokenProvider.getToken()}`,
+          Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json'
         }
       });
-    const response = await send();
-    if (response.status !== 401 || !this.tokenProvider.invalidate()) {
-      return response;
+    const token = await this.tokenProvider.getToken();
+    let response = await send(token);
+    let refreshed = false;
+    // The provider is told which token was rejected, so that a request whose
+    // 401 arrives after another request already refreshed the token reuses
+    // the new one instead of discarding it.
+    if (response.status === 401 && this.tokenProvider.invalidate(token)) {
+      // Release the rejected response first: until its body is read or
+      // cancelled it keeps a connection busy.
+      await response.body?.cancel();
+      response = await send(await this.tokenProvider.getToken());
+      refreshed = true;
     }
-    return send();
+    if (response.status === 401) {
+      const reason = (await response.text()).replace(/\s+/g, ' ').trim().slice(0, 200);
+      throw new Error(
+        `ArgoCD at ${this.baseUrl} answered 401 Unauthorized: the token (${this.tokenProvider.description}) was rejected` +
+          (refreshed ? ' again after being refreshed' : '') +
+          (reason ? `: ${reason}` : '')
+      );
+    }
+    return response;
   }
 
   private async request<R>(

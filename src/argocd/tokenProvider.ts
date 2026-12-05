@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { logger } from '../logging/logging.js';
 
 // A TokenProvider yields the bearer token the HttpClient sends to an ArgoCD
 // instance. Static tokens are returned as-is; command-backed tokens are
@@ -12,11 +13,12 @@ export interface TokenProvider {
   // Resolve the token to use for the next request. Rejects (never resolves to
   // an empty string) when no token can be obtained.
   getToken(): Promise<string>;
-  // Drop any cached token so the next getToken() obtains a fresh one. Returns
-  // true when a fresh token can actually be obtained, false when the provider
-  // has nothing else to offer (a static token) — callers use this to decide
-  // whether a request rejected as unauthenticated is worth retrying.
-  invalidate(): boolean;
+  // Report that `rejectedToken`, a value getToken() returned earlier, was
+  // refused, so that it is not handed out again. Returns true when a different
+  // token can be obtained, false when the provider has nothing else to offer
+  // (a static token) — callers use this to decide whether a request rejected
+  // as unauthenticated is worth retrying.
+  invalidate(rejectedToken: string): boolean;
 }
 
 export class StaticTokenProvider implements TokenProvider {
@@ -106,55 +108,69 @@ export class CommandTokenProvider implements TokenProvider {
     return this.inflight;
   }
 
-  public invalidate(): boolean {
-    this.cached = undefined;
+  // Only the rejected token is dropped. Requests sent around the same time
+  // carry the same token and are rejected together; by the time the later
+  // rejections arrive the cache may already hold the token an earlier one
+  // obtained, and that one must be reused rather than thrown away.
+  public invalidate(rejectedToken: string): boolean {
+    if (this.cached?.token === rejectedToken) {
+      this.cached = undefined;
+    }
     return true;
   }
 
+  // Run the command once. Everything a caller can see is built here from the
+  // executable's name and how the run ended; what the command printed never
+  // is. stdout is where the token would be, and stderr is free-form helper
+  // output that can carry credentials too (a traced script, a verbose HTTP
+  // client), so stderr goes to the server log for the operator instead.
   private run(): Promise<string> {
     const [file, ...args] = this.command;
-    const timeoutSeconds = this.timeoutMs / 1000;
+    const timeoutReason = `timed out after ${this.timeoutMs / 1000}s`;
     return new Promise<string>((resolve, reject) => {
-      execFile(
+      let timedOut = false;
+      const child = execFile(
         file,
         args,
-        {
-          timeout: this.timeoutMs,
-          maxBuffer: MAX_OUTPUT_BYTES,
-          encoding: 'utf8',
-          windowsHide: true
-        },
+        // killSignal is what Node sends when the output limit is exceeded.
+        { maxBuffer: MAX_OUTPUT_BYTES, killSignal: 'SIGKILL', encoding: 'utf8', windowsHide: true },
         (error, stdout, stderr) => {
-          if (error) {
-            const failure = error as Error & {
-              killed?: boolean;
-              signal?: NodeJS.Signals | null;
-              code?: number | string | null;
-            };
-            // Node reports a timeout as a SIGTERM-killed process; surface it
-            // as such rather than as an opaque "null exit code".
-            if (failure.killed && failure.signal) {
-              reject(
-                new Error(`${this.description} timed out after ${timeoutSeconds}s${detail(stderr)}`)
-              );
-            } else if (typeof failure.code === 'number') {
-              reject(
-                new Error(`${this.description} exited with code ${failure.code}${detail(stderr)}`)
-              );
-            } else {
-              // Spawn failures (ENOENT, EACCES, …): the code is the errno string.
-              reject(new Error(`${this.description} could not be run: ${failure.message}`));
-            }
-            return;
-          }
+          clearTimeout(deadline);
           const token = stdout.trim();
-          if (!token) {
-            reject(new Error(`${this.description} produced no output${detail(stderr)}`));
+          const reason = timedOut
+            ? timeoutReason
+            : error
+              ? failureReason(error)
+              : outputProblem(token);
+          if (!reason) {
+            resolve(token);
             return;
           }
-          resolve(token);
+          const output = stderr.trim().slice(-MAX_LOGGED_STDERR_CHARS);
+          if (output) {
+            logger.warn({ stderr: output }, `ArgoCD token ${this.description} ${reason}`);
+          }
+          // After a timeout this is a no-op: callers were answered at the
+          // deadline, and only the log line above is still of use.
+          reject(
+            new Error(
+              `${this.description} ${reason}${output ? ' (its stderr is in the server log)' : ''}`
+            )
+          );
         }
       );
+      // The deadline is enforced here rather than with execFile's `timeout`,
+      // which sends SIGTERM and then waits for the process to exit: a helper
+      // that handles or ignores the signal would keep every caller sharing
+      // this run waiting. Callers are released at the deadline whether or not
+      // the process has gone, and it is sent SIGKILL, which it cannot handle.
+      const deadline = setTimeout(() => {
+        timedOut = true;
+        reject(new Error(`${this.description} ${timeoutReason}`));
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.kill('SIGKILL');
+      }, this.timeoutMs);
     });
   }
 }
@@ -162,10 +178,43 @@ export class CommandTokenProvider implements TokenProvider {
 const isPositiveNumber = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0;
 
-// A trimmed excerpt of stderr for error messages: helpers like gcloud/argocd
-// put the actionable hint ("not logged in", "run … login") there. stdout is
-// deliberately never included, since that is where the token would be.
-const detail = (stderr: string): string => {
-  const text = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 300);
-  return text ? `: ${text}` : '';
+// What the command must print, once surrounding whitespace is trimmed: one run
+// of visible ASCII characters. Anything else is not a token. Output with a
+// line break or a space in it is a token plus something else (a status line, a
+// warning), and control or non-ASCII characters cannot go in a header at all:
+// fetch refuses such a value with an error that quotes it in full.
+const SINGLE_TOKEN = /^[\x21-\x7e]+$/;
+
+// Why the (trimmed) stdout of a successful run cannot be used as the token, or
+// undefined when it can.
+const outputProblem = (output: string): string | undefined => {
+  if (!output) {
+    return 'produced no output';
+  }
+  if (!SINGLE_TOKEN.test(output)) {
+    return 'printed output that is not a single token';
+  }
+  return undefined;
+};
+
+// How much of a failed command's stderr is kept for the server log.
+const MAX_LOGGED_STDERR_CHARS = 2000;
+
+// How a failed run ended, from the fields Node sets on the error. The error's
+// message is not used: for a process that exits non-zero or is killed it is
+// "Command failed: <the whole command line>\n<all of stderr>".
+const failureReason = (error: Error): string => {
+  const { code, signal } = error as Error & {
+    code?: number | string | null;
+    signal?: NodeJS.Signals | null;
+  };
+  if (typeof code === 'number') {
+    return `exited with code ${code}`;
+  }
+  if (signal) {
+    return `was terminated by ${signal}`;
+  }
+  // Could not be started (ENOENT, EACCES, …) or printed more than
+  // MAX_OUTPUT_BYTES: the code is an errno or Node error name.
+  return typeof code === 'string' ? `failed (${code})` : 'failed';
 };

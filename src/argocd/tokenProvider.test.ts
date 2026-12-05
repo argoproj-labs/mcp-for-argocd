@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CommandTokenProvider, StaticTokenProvider } from './tokenProvider.js';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { CommandTokenProvider, StaticTokenProvider, type TokenProvider } from './tokenProvider.js';
+import { logger } from '../logging/logging.js';
 
 // The command providers under test run real child processes. We use the current
 // node binary with `-e` so the tests are hermetic and portable: no shell, no
@@ -11,12 +13,14 @@ import { CommandTokenProvider, StaticTokenProvider } from './tokenProvider.js';
 const nodeCmd = (script: string): string[] => [process.execPath, '-e', script];
 
 // Counts how many times a command actually ran by having each run append a
-// byte to a scratch file. The file lives in a throwaway temp dir.
+// byte to a scratch file. The file lives in a throwaway temp dir. Each run
+// prints a distinct token (`tok-1`, `tok-2`, …) so tests can tell them apart.
 const withRunCounter = (): { command: string[]; runs: () => number; cleanup: () => void } => {
   const dir = mkdtempSync(join(tmpdir(), 'token-provider-test-'));
   const file = join(dir, 'runs');
+  const path = JSON.stringify(file);
   const command = nodeCmd(
-    `require('fs').appendFileSync(${JSON.stringify(file)}, 'x'); process.stdout.write('tok-' + process.pid)`
+    `const fs = require('fs'); fs.appendFileSync(${path}, 'x'); process.stdout.write('tok-' + fs.readFileSync(${path}, 'utf8').length)`
   );
   return {
     command,
@@ -39,8 +43,8 @@ test('StaticTokenProvider returns the configured token', async () => {
 });
 
 test('StaticTokenProvider cannot be refreshed: invalidate reports false', () => {
-  const provider = new StaticTokenProvider('static-token');
-  assert.equal(provider.invalidate(), false);
+  const provider: TokenProvider = new StaticTokenProvider('static-token');
+  assert.equal(provider.invalidate('static-token'), false);
 });
 
 // --- CommandTokenProvider: happy path ------------------------------------
@@ -101,13 +105,52 @@ test('CommandTokenProvider coalesces concurrent cache misses into one execution'
   }
 });
 
-test('CommandTokenProvider.invalidate drops the cache and reports true', async () => {
+test('CommandTokenProvider.invalidate drops the rejected token and reports true', async () => {
   const counter = withRunCounter();
   try {
     const provider = new CommandTokenProvider({ command: counter.command, ttlSeconds: 60 });
-    await provider.getToken();
-    assert.equal(provider.invalidate(), true);
-    await provider.getToken();
+    const rejected = await provider.getToken();
+    assert.equal(provider.invalidate(rejected), true);
+    assert.notEqual(await provider.getToken(), rejected);
+    assert.equal(counter.runs(), 2);
+  } finally {
+    counter.cleanup();
+  }
+});
+
+test('CommandTokenProvider.invalidate keeps a token newer than the rejected one', async () => {
+  // Two requests were sent with the same token and both get a 401. The first
+  // 401 refreshes the token; the second arrives afterwards and must reuse that
+  // refreshed token instead of discarding it and running the command again.
+  const counter = withRunCounter();
+  try {
+    const provider = new CommandTokenProvider({ command: counter.command, ttlSeconds: 60 });
+    const stale = await provider.getToken();
+
+    assert.equal(provider.invalidate(stale), true);
+    const fresh = await provider.getToken();
+    assert.notEqual(fresh, stale);
+
+    assert.equal(provider.invalidate(stale), true, 'still worth retrying: a newer token exists');
+    assert.equal(await provider.getToken(), fresh);
+    assert.equal(counter.runs(), 2);
+  } finally {
+    counter.cleanup();
+  }
+});
+
+test('CommandTokenProvider.invalidate during a refresh joins it instead of starting another', async () => {
+  const counter = withRunCounter();
+  try {
+    const provider = new CommandTokenProvider({ command: counter.command, ttlSeconds: 60 });
+    const stale = await provider.getToken();
+
+    provider.invalidate(stale);
+    const first = provider.getToken();
+    provider.invalidate(stale);
+    const second = provider.getToken();
+
+    assert.equal(await first, await second);
     assert.equal(counter.runs(), 2);
   } finally {
     counter.cleanup();
@@ -130,16 +173,95 @@ test('CommandTokenProvider rejects when the command prints nothing', async () =>
   await assert.rejects(() => provider.getToken(), /produced no output/);
 });
 
-test('CommandTokenProvider rejects when the command exits non-zero, including stderr', async () => {
+test('CommandTokenProvider rejects output that is not a single token, without echoing it', async () => {
+  // A helper that prints a status line next to the token, a token with inner
+  // whitespace, or bytes that cannot go in a header: none may be cached or
+  // sent, and none may be quoted in the error (the token is in there).
+  const outputs = [
+    'Refreshing session...\nleaked-secret\n',
+    'leaked-secret trailing-word',
+    'leaked-secret\u0000',
+    'leaked-secret-\u00e9'
+  ];
+  for (const output of outputs) {
+    const provider = new CommandTokenProvider({
+      command: nodeCmd(`process.stdout.write(${JSON.stringify(output)})`)
+    });
+    await assert.rejects(
+      () => provider.getToken(),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /not a single token/);
+        assert.ok(!error.message.includes('leaked-secret'));
+        return true;
+      }
+    );
+  }
+});
+
+test('CommandTokenProvider rejects when the command exits non-zero, without echoing stderr', async () => {
   const provider = new CommandTokenProvider({
-    command: nodeCmd(`process.stderr.write('not logged in'); process.exit(3)`)
+    command: nodeCmd(`process.stderr.write('password=hunter2'); process.exit(3)`)
   });
   await assert.rejects(
     () => provider.getToken(),
     (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.match(error.message, /exited with code 3/);
-      assert.match(error.message, /not logged in/);
+      assert.ok(!error.message.includes('hunter2'));
+      return true;
+    }
+  );
+});
+
+test('CommandTokenProvider writes the stderr of a failed command to the server log', async () => {
+  // The hint a helper prints ("run … login") is for the operator: it goes to
+  // the server log rather than into the tool result.
+  const warn = mock.method(logger, 'warn', () => {});
+  try {
+    const provider = new CommandTokenProvider({
+      command: nodeCmd(`process.stderr.write('run login first'); process.exit(3)`)
+    });
+    await assert.rejects(() => provider.getToken(), /exited with code 3/);
+    assert.equal(warn.mock.callCount(), 1);
+    assert.match(JSON.stringify(warn.mock.calls[0].arguments), /run login first/);
+  } finally {
+    warn.mock.restore();
+  }
+});
+
+test('CommandTokenProvider reports a signal-terminated command by signal only', async () => {
+  // Node's own message for this case is "Command failed: <full command>\n
+  // <stderr>", which would put the arguments and stderr into the tool error.
+  const provider = new CommandTokenProvider({
+    command: [
+      ...nodeCmd(`process.stderr.write('password=hunter2'); process.kill(process.pid, 'SIGKILL')`),
+      '--',
+      '--audiences=secret-client-id'
+    ]
+  });
+  await assert.rejects(
+    () => provider.getToken(),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /terminated by SIGKILL/);
+      assert.ok(!error.message.includes('secret-client-id'));
+      assert.ok(!error.message.includes('hunter2'));
+      return true;
+    }
+  );
+});
+
+test('CommandTokenProvider rejects a command that floods stdout, without echoing it', async () => {
+  const provider = new CommandTokenProvider({
+    command: nodeCmd(`process.stdout.write('leaked-secret'.repeat(200000))`)
+  });
+  await assert.rejects(
+    () => provider.getToken(),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /MAXBUFFER/);
+      assert.ok(!error.message.includes('leaked-secret'));
       return true;
     }
   );
@@ -156,6 +278,40 @@ test('CommandTokenProvider rejects when the command exceeds its timeout', async 
     timeoutSeconds: 0.2
   });
   await assert.rejects(() => provider.getToken(), /timed out after 0.2s/);
+});
+
+test('CommandTokenProvider fails at the deadline and kills a helper that ignores SIGTERM', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-provider-test-'));
+  const pidFile = join(dir, 'pid');
+  const isRunning = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    const provider = new CommandTokenProvider({
+      command: nodeCmd(
+        `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); process.on('SIGTERM', () => {}); setTimeout(() => {}, 30000)`
+      ),
+      timeoutSeconds: 1
+    });
+
+    const started = Date.now();
+    await assert.rejects(() => provider.getToken(), /timed out after 1s/);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 5000, `rejected ${elapsed}ms after starting, not when the helper exited`);
+
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    for (let attempt = 0; attempt < 50 && isRunning(pid); attempt += 1) {
+      await sleep(100);
+    }
+    assert.equal(isRunning(pid), false, 'the helper is not left running');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('CommandTokenProvider does not cache a failure: the next call re-runs the command', async () => {
