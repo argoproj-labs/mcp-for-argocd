@@ -95,7 +95,10 @@ export class TokenRegistry {
       throw new Error('ArgoCD token registry entry is missing baseUrl');
     }
     const where = `for "${entry.baseUrl}"`;
-    const hasToken = Boolean(entry.token);
+    // Which of the two is given is decided by presence, not truthiness, so an
+    // entry carrying both is rejected whatever their values. The values are
+    // checked afterwards: the file is JSON, so either can be of any type.
+    const hasToken = entry.token !== undefined;
     const hasCommand = entry.tokenCommand !== undefined;
     if (hasToken === hasCommand) {
       throw new Error(
@@ -103,12 +106,15 @@ export class TokenRegistry {
       );
     }
     if (hasToken) {
+      if (typeof entry.token !== 'string' || !entry.token.trim()) {
+        throw new Error(`ArgoCD token registry entry ${where}: "token" must be a non-empty string`);
+      }
       if (entry.tokenTTLSeconds !== undefined || entry.tokenCommandTimeoutSeconds !== undefined) {
         throw new Error(
           `ArgoCD token registry entry ${where}: "tokenTTLSeconds" and "tokenCommandTimeoutSeconds" are only valid with "tokenCommand"`
         );
       }
-      return new StaticTokenProvider(entry.token as string);
+      return new StaticTokenProvider(entry.token);
     }
     try {
       return new CommandTokenProvider({

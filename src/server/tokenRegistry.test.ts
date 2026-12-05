@@ -104,10 +104,6 @@ test('tokenCommand entries pass TTL and timeout through to the provider', async 
 
 test('constructor throws when an entry has neither token nor tokenCommand', () => {
   assert.throws(
-    () => new TokenRegistry([{ baseUrl: 'https://argo-a.example.com', token: '' }]),
-    /exactly one of "token" or "tokenCommand"/
-  );
-  assert.throws(
     () => new TokenRegistry([{ baseUrl: 'https://argo-a.example.com' }]),
     /exactly one of "token" or "tokenCommand"/
   );
@@ -121,6 +117,32 @@ test('constructor throws when an entry has both token and tokenCommand', () => {
       ]),
     /exactly one of "token" or "tokenCommand"/
   );
+});
+
+test('constructor counts an empty token as present when a tokenCommand is also given', () => {
+  // The exclusion is about which fields are present, not which are truthy: an
+  // entry that carries both is ambiguous even when the token is empty.
+  assert.throws(
+    () =>
+      new TokenRegistry([
+        { baseUrl: 'https://argo-a.example.com', token: '', tokenCommand: ['helper'] }
+      ]),
+    /exactly one of "token" or "tokenCommand"/
+  );
+});
+
+test('constructor throws when token is not a non-empty string', () => {
+  // The file is JSON, so a token can arrive as any JSON type.
+  for (const token of ['', '   ', 42, null, true, ['token-a'], { value: 'token-a' }]) {
+    assert.throws(
+      () =>
+        new TokenRegistry([
+          { baseUrl: 'https://argo-a.example.com', token: token as unknown as string }
+        ]),
+      /"token" must be a non-empty string/,
+      `token: ${JSON.stringify(token)}`
+    );
+  }
 });
 
 test('constructor throws when tokenCommand is not a non-empty array of strings', () => {
