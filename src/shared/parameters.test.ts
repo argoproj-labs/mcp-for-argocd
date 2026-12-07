@@ -8,12 +8,15 @@ import {
   buildPatchOps,
   detectDurability,
   kustomizeImageKey,
+  kustomizeImageMatches,
   mergeMap,
   removeFromList,
   removeKeyed,
   removeMapKeys,
   resolveTargetSource,
   setScalar,
+  sourceTypesOf,
+  valuesShadowedByObject,
   unsetScalar,
   upsertKeyed,
   type KustomizeReplica,
@@ -1344,7 +1347,10 @@ test('buildPatchOps emits one add for the whole block when the block was absent'
   const ops = buildPatchOps(undefined, before, after, [
     { field: 'helm.parameters', op: 'set', key: 'a', from: null, to: { name: 'a', value: '1' } }
   ]);
+  // The add is guarded by a test of the source as read: RFC 6902 cannot test for the
+  // block's absence, and a block created since the read would be replaced wholesale.
   assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/source', value: { repoURL: 'r' } },
     { op: 'add', path: '/spec/source/helm', value: { parameters: [{ name: 'a', value: '1' }] } }
   ]);
 });
@@ -1378,12 +1384,17 @@ test('buildPatchOps emits per-field ops with a test guard when the block existed
 test('buildPatchOps omits the test op for a field that did not exist at read time', () => {
   // An unconditional `test` op would fail on every first write of a field, because
   // RFC 6902 `test` fails on a path that is not there rather than matching undefined.
+  // The enclosing block is tested instead, so a field created since the read is not
+  // overwritten.
   const before = { helm: { releaseName: 'r' } };
   const after = { helm: { releaseName: 'r', values: 'a: 1' } };
   const ops = buildPatchOps(undefined, before, after, [
     { field: 'helm.values', op: 'set', from: null, to: 'a: 1' }
   ]);
-  assert.deepEqual(ops, [{ op: 'add', path: '/spec/source/helm/values', value: 'a: 1' }]);
+  assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/source/helm', value: { releaseName: 'r' } },
+    { op: 'add', path: '/spec/source/helm/values', value: 'a: 1' }
+  ]);
 });
 
 test('buildPatchOps emits remove when a field is emptied', () => {
@@ -1460,7 +1471,9 @@ test('buildPatchOps targets /spec/sources/{i} when sourceIndex is given', () => 
   const ops = buildPatchOps(1, before, after, [
     { field: 'helm.values', op: 'set', from: 'a: 1', to: 'a: 2' }
   ]);
+  // This source has none of the identity fields, so it is pinned by its whole value.
   assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/sources/1', value: { helm: { values: 'a: 1' } } },
     { op: 'test', path: '/spec/sources/1/helm/values', value: 'a: 1' },
     { op: 'add', path: '/spec/sources/1/helm/values', value: 'a: 2' }
   ]);
@@ -1474,6 +1487,7 @@ test('buildPatchOps targets /spec/sources/0 for the first source of a multi-sour
     { field: 'helm.values', op: 'set', from: 'a: 1', to: 'a: 2' }
   ]);
   assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/sources/0', value: { helm: { values: 'a: 1' } } },
     { op: 'test', path: '/spec/sources/0/helm/values', value: 'a: 1' },
     { op: 'add', path: '/spec/sources/0/helm/values', value: 'a: 2' }
   ]);
@@ -1528,6 +1542,7 @@ test('buildPatchOps keeps the blocks apart when only helm existed at read time',
   assert.deepEqual(ops, [
     { op: 'test', path: '/spec/source/helm/values', value: 'a: 1' },
     { op: 'add', path: '/spec/source/helm/values', value: 'a: 2' },
+    { op: 'test', path: '/spec/source', value: { helm: { values: 'a: 1' } } },
     { op: 'add', path: '/spec/source/kustomize', value: { namePrefix: 'y-' } }
   ]);
 });
@@ -1542,6 +1557,7 @@ test('buildPatchOps keeps the blocks apart when only kustomize existed at read t
     { field: 'helm.values', op: 'set', from: null, to: 'v' }
   ]);
   assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/source', value: { kustomize: { namePrefix: 'x-' } } },
     { op: 'add', path: '/spec/source/helm', value: { values: 'v' } },
     { op: 'test', path: '/spec/source/kustomize/namePrefix', value: 'x-' },
     { op: 'add', path: '/spec/source/kustomize/namePrefix', value: 'y-' }
@@ -1624,6 +1640,7 @@ test('buildPatchOps consumes applyParameterOverrides output for a real merge', (
   assert.deepEqual(buildPatchOps(undefined, original, source, changes), [
     { op: 'test', path: '/spec/source/helm/parameters', value: [{ name: 'a', value: '1' }] },
     { op: 'remove', path: '/spec/source/helm/parameters' },
+    { op: 'test', path: '/spec/source', value: original },
     { op: 'add', path: '/spec/source/kustomize', value: { namePrefix: 'new-' } }
   ]);
 });
@@ -1644,7 +1661,10 @@ test('buildPatchOps does not resolve a field name through Object.prototype', () 
     { helm: { releaseName: 'r', constructor: 'x' } },
     [{ field: 'helm.constructor', op: 'set', from: null, to: 'x' }]
   );
-  assert.deepEqual(ops, [{ op: 'add', path: '/spec/source/helm/constructor', value: 'x' }]);
+  assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/source/helm', value: { releaseName: 'r' } },
+    { op: 'add', path: '/spec/source/helm/constructor', value: 'x' }
+  ]);
 });
 
 test('buildPatchOps emits a pair per field when one block has two changed fields', () => {
@@ -1680,7 +1700,11 @@ test('buildPatchOps targets /spec/sources/{i} for a block absent at read time to
   const ops = buildPatchOps(1, { repoURL: 'r' }, { repoURL: 'r', helm: { values: 'a: 1' } }, [
     { field: 'helm.values', op: 'set', from: null, to: 'a: 1' }
   ]);
-  assert.deepEqual(ops, [{ op: 'add', path: '/spec/sources/1/helm', value: { values: 'a: 1' } }]);
+  // The whole-source test covers the identity check too, so no separate identity tests.
+  assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/sources/1', value: { repoURL: 'r' } },
+    { op: 'add', path: '/spec/sources/1/helm', value: { values: 'a: 1' } }
+  ]);
 });
 
 test('buildPatchOps does not add a block that would hold nothing but empty containers', () => {
@@ -1708,6 +1732,7 @@ test('buildPatchOps adds an absent block carrying only its non-empty fields', ()
     ]
   );
   assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/source', value: { repoURL: 'r' } },
     {
       op: 'add',
       path: '/spec/source/helm',
@@ -1727,7 +1752,10 @@ test('buildPatchOps adds an absent block whose only field is the empty string', 
   const ops = buildPatchOps(undefined, { repoURL: 'r' }, { repoURL: 'r', helm: { values: '' } }, [
     { field: 'helm.values', op: 'set', from: null, to: '' }
   ]);
-  assert.deepEqual(ops, [{ op: 'add', path: '/spec/source/helm', value: { values: '' } }]);
+  assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/source', value: { repoURL: 'r' } },
+    { op: 'add', path: '/spec/source/helm', value: { values: '' } }
+  ]);
 });
 
 test('detectDurability flags an ApplicationSet owner reference', () => {
@@ -1771,16 +1799,27 @@ test('detectDurability finds the ApplicationSet owner among other owner referenc
   assert.deepEqual(result.managedBy, { kind: 'ApplicationSet', name: 'prod-apps' });
 });
 
+// Tracking settings as GET /api/v1/settings reports them. Most tests below pin one: the
+// verdict on a label, and on the absence of any signal, depends on how Argo CD tracks.
+const ANNOTATION_TRACKING = {
+  appLabelKey: 'app.kubernetes.io/instance',
+  trackingMethod: 'annotation'
+};
+const LABEL_TRACKING = { appLabelKey: 'app.kubernetes.io/instance', trackingMethod: 'label' };
+
 test('detectDurability ignores an owner reference that is not an ApplicationSet', () => {
   // Catches the kind comparison loosened to any owner reference, or to a substring — this
   // reference's kind satisfies `kind.includes('Application')`. Only the ApplicationSet
   // controller reconciles a generated spec back to a template, so nothing else warrants a
   // warning, and warning anyway would train the caller to ignore the field.
   assert.deepEqual(
-    detectDurability({
-      metadata: { name: 'my-app', ownerReferences: [{ kind: 'Application', name: 'root-app' }] }
-    }),
-    { durable: true }
+    detectDurability(
+      {
+        metadata: { name: 'my-app', ownerReferences: [{ kind: 'Application', name: 'root-app' }] }
+      },
+      ANNOTATION_TRACKING
+    ),
+    { durable: true, signals: [] }
   );
 });
 
@@ -1788,11 +1827,17 @@ test('detectDurability flags a tracking label naming a different application', (
   // Catches the label source dropped, or read out of the annotation map, and the app-of-apps
   // branch removed. The note has to name the parent: the caller cannot act on "some parent
   // reverts this" without knowing which application to change.
-  const result = detectDurability({
-    metadata: { name: 'child-app', labels: { 'app.kubernetes.io/instance': 'root-app' } }
-  });
+  //
+  // Under label tracking: Argo CD writes the label itself then, so it can be trusted.
+  const result = detectDurability(
+    { metadata: { name: 'child-app', labels: { 'app.kubernetes.io/instance': 'root-app' } } },
+    LABEL_TRACKING
+  );
   assert.equal(result.durable, false);
   assert.deepEqual(result.managedBy, { kind: 'Application', name: 'root-app' });
+  assert.deepEqual(result.signals, [
+    { source: 'instanceLabel', key: 'app.kubernetes.io/instance', value: 'root-app' }
+  ]);
   assert.match(result.note ?? '', /"root-app"/);
   assert.match(result.note ?? '', /selfHeal/);
   // Same reason as the ApplicationSet note: a warning that inverts into "will be preserved"
@@ -1826,10 +1871,16 @@ test('detectDurability ignores a tracking label naming the application itself', 
   // set, so dropping the self-reference check reports ordinary applications as unsafe to write
   // to and makes the warning meaningless.
   assert.deepEqual(
-    detectDurability({
-      metadata: { name: 'my-app', labels: { 'app.kubernetes.io/instance': 'my-app' } }
-    }),
-    { durable: true }
+    detectDurability(
+      {
+        metadata: { name: 'my-app', labels: { 'app.kubernetes.io/instance': 'my-app' } }
+      },
+      ANNOTATION_TRACKING
+    ),
+    {
+      durable: true,
+      signals: [{ source: 'instanceLabel', key: 'app.kubernetes.io/instance', value: 'my-app' }]
+    }
   );
 });
 
@@ -1838,15 +1889,23 @@ test('detectDurability ignores a tracking annotation naming the application itse
   // parsed app name: comparing the raw tracking id against metadata.name never matches, so
   // this self-tracking application would be reported as externally managed.
   assert.deepEqual(
-    detectDurability({
-      metadata: {
-        name: 'my-app',
-        annotations: {
-          'argocd.argoproj.io/tracking-id': 'my-app:argoproj.io/Application:argocd/my-app'
+    detectDurability(
+      {
+        metadata: {
+          name: 'my-app',
+          annotations: {
+            'argocd.argoproj.io/tracking-id': 'my-app:argoproj.io/Application:argocd/my-app'
+          }
         }
-      }
-    }),
-    { durable: true }
+      },
+      ANNOTATION_TRACKING
+    ),
+    {
+      durable: true,
+      signals: [
+        { source: 'trackingAnnotation', key: 'argocd.argoproj.io/tracking-id', value: 'my-app' }
+      ]
+    }
   );
 });
 
@@ -1892,14 +1951,18 @@ test('detectDurability reports durable when no management signal is present', ()
   // managedBy and note are absent rather than present-and-empty, which asserting durable alone
   // would not. Empty maps and a missing metadata block are the same answer — the last two
   // reject a truthiness slip that treats an empty label value as a parent name.
-  assert.deepEqual(detectDurability({ metadata: { name: 'my-app' } }), { durable: true });
-  assert.deepEqual(detectDurability({ metadata: {} }), { durable: true });
-  assert.deepEqual(detectDurability({}), { durable: true });
+  const none = { durable: true, signals: [] };
+  assert.deepEqual(detectDurability({ metadata: { name: 'my-app' } }, ANNOTATION_TRACKING), none);
+  assert.deepEqual(detectDurability({ metadata: {} }, ANNOTATION_TRACKING), none);
+  assert.deepEqual(detectDurability({}, ANNOTATION_TRACKING), none);
   assert.deepEqual(
-    detectDurability({
-      metadata: { name: 'my-app', labels: { 'app.kubernetes.io/instance': '' }, annotations: {} }
-    }),
-    { durable: true }
+    detectDurability(
+      {
+        metadata: { name: 'my-app', labels: { 'app.kubernetes.io/instance': '' }, annotations: {} }
+      },
+      ANNOTATION_TRACKING
+    ),
+    none
   );
 });
 
@@ -1931,13 +1994,18 @@ test('detectDurability skips a tracking id with no application name and reads th
   // first usable one: a tracking id whose app-name segment is empty would then shadow the
   // label and suppress the warning altogether, which is the one outcome with no recovery —
   // the caller never learns the write is going to be reverted.
-  const result = detectDurability({
-    metadata: {
-      name: 'child-app',
-      labels: { 'app.kubernetes.io/instance': 'root-app' },
-      annotations: { 'argocd.argoproj.io/tracking-id': ':argoproj.io/Application:argocd/child-app' }
-    }
-  });
+  const result = detectDurability(
+    {
+      metadata: {
+        name: 'child-app',
+        labels: { 'app.kubernetes.io/instance': 'root-app' },
+        annotations: {
+          'argocd.argoproj.io/tracking-id': ':argoproj.io/Application:argocd/child-app'
+        }
+      }
+    },
+    LABEL_TRACKING
+  );
   assert.equal(result.durable, false);
   assert.deepEqual(result.managedBy, { kind: 'Application', name: 'root-app' });
 });
@@ -1948,9 +2016,12 @@ test('detectDurability flags a parent whose name extends this application name',
   // the 63-character truncation case documented in the source — passes every other test here,
   // because every name pair in them is prefix-disjoint. Under it a child named web with parent
   // web-apps gets no warning at all, and "web" / "web-apps" is an ordinary naming convention.
-  const result = detectDurability({
-    metadata: { name: 'web', labels: { 'app.kubernetes.io/instance': 'web-apps' } }
-  });
+  const result = detectDurability(
+    {
+      metadata: { name: 'web', labels: { 'app.kubernetes.io/instance': 'web-apps' } }
+    },
+    LABEL_TRACKING
+  );
   assert.equal(result.durable, false);
   assert.deepEqual(result.managedBy, { kind: 'Application', name: 'web-apps' });
 });
@@ -1961,13 +2032,303 @@ test('detectDurability warns from the label when the tracking annotation names t
   // is also defensible; this pins the other direction, that a label naming someone else is
   // still reported. The choice is the asymmetry: a warning the caller can dismiss costs a
   // second look, a missed one is a change that disappears with no signal.
-  const result = detectDurability({
-    metadata: {
-      name: 'app',
-      labels: { 'app.kubernetes.io/instance': 'other' },
-      annotations: { 'argocd.argoproj.io/tracking-id': 'app:argoproj.io/Application:argocd/app' }
-    }
-  });
+  const result = detectDurability(
+    {
+      metadata: {
+        name: 'app',
+        labels: { 'app.kubernetes.io/instance': 'other' },
+        annotations: { 'argocd.argoproj.io/tracking-id': 'app:argoproj.io/Application:argocd/app' }
+      }
+    },
+    { trackingMethod: 'annotation+label' }
+  );
   assert.equal(result.durable, false);
   assert.deepEqual(result.managedBy, { kind: 'Application', name: 'other' });
+});
+
+// Review: a Helm chart can set app.kubernetes.io/instance to its release name, and under
+// annotation tracking Argo CD never overwrites it, so the label may name an application that
+// does not exist. Reported as unknown, with the label in signals and no managedBy.
+test('detectDurability reports unknown for an instance label Argo CD does not write', () => {
+  const result = detectDurability(
+    { metadata: { name: 'child-app', labels: { 'app.kubernetes.io/instance': 'my-release' } } },
+    ANNOTATION_TRACKING
+  );
+  assert.equal(result.durable, 'unknown');
+  assert.equal(result.managedBy, undefined);
+  assert.deepEqual(result.signals, [
+    { source: 'instanceLabel', key: 'app.kubernetes.io/instance', value: 'my-release' }
+  ]);
+  assert.match(result.note ?? '', /"my-release"/);
+  assert.match(result.note ?? '', /Helm chart/);
+});
+
+// Review: with label tracking under a custom application.instanceLabelKey, the default key is
+// the wrong place to look. The configured key is read, and the default one ignored.
+test('detectDurability reads the label under the configured instanceLabelKey', () => {
+  const settings = { appLabelKey: 'argocd.example.com/app', trackingMethod: 'label' };
+  const result = detectDurability(
+    {
+      metadata: {
+        name: 'child-app',
+        labels: { 'argocd.example.com/app': 'root-app', 'app.kubernetes.io/instance': 'x' }
+      }
+    },
+    settings
+  );
+  assert.equal(result.durable, false);
+  assert.deepEqual(result.managedBy, { kind: 'Application', name: 'root-app' });
+  assert.deepEqual(result.signals, [
+    { source: 'instanceLabel', key: 'argocd.example.com/app', value: 'root-app' }
+  ]);
+
+  // And the absence of the configured label is conclusive under label tracking.
+  assert.deepEqual(detectDurability({ metadata: { name: 'my-app' } }, settings), {
+    durable: true,
+    signals: []
+  });
+});
+
+// Review: without the tracking settings, "no signal found" cannot rule out a parent tracking
+// by a custom label key, and neither can a label be trusted — both are unknown, never a
+// reassuring durable: true. Owner references and the tracking annotation still decide alone.
+test('detectDurability reports unknown when the tracking settings are unavailable', () => {
+  const none = detectDurability({ metadata: { name: 'my-app' } });
+  assert.equal(none.durable, 'unknown');
+  assert.deepEqual(none.signals, []);
+  assert.match(none.note ?? '', /instanceLabelKey/);
+
+  const label = detectDurability({
+    metadata: { name: 'child-app', labels: { 'app.kubernetes.io/instance': 'root-app' } }
+  });
+  assert.equal(label.durable, 'unknown');
+
+  const annotation = detectDurability({
+    metadata: {
+      name: 'child-app',
+      annotations: { 'argocd.argoproj.io/tracking-id': 'root-app:argoproj.io/Application:argocd/c' }
+    }
+  });
+  assert.equal(annotation.durable, false);
+
+  const blank = detectDurability({ metadata: { name: 'my-app' } }, {});
+  assert.equal(blank.durable, 'unknown');
+});
+
+// ---------------------------------------------------------------------------
+// Review follow-ups (PR #144)
+
+// Review 2: a block or field absent at read time is created by an `add` that RFC 6902 cannot
+// make conditional on absence, so the nearest existing parent is tested instead.
+test('buildPatchOps tests the enclosing block once before adding fields that were absent', () => {
+  const before = { helm: { releaseName: 'r', values: 'a: 1' } };
+  const after = {
+    helm: { releaseName: 'r', values: 'a: 2', valueFiles: ['v.yaml'], parameters: [{ name: 'p' }] }
+  };
+  const ops = buildPatchOps(undefined, before, after, [
+    { field: 'helm.values', op: 'set', from: 'a: 1', to: 'a: 2' },
+    { field: 'helm.valueFiles', op: 'set', key: 'v.yaml', from: null, to: 'v.yaml' },
+    { field: 'helm.parameters', op: 'set', key: 'p', from: null, to: { name: 'p' } }
+  ]);
+  assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/source/helm', value: before.helm },
+    { op: 'test', path: '/spec/source/helm/values', value: 'a: 1' },
+    { op: 'add', path: '/spec/source/helm/values', value: 'a: 2' },
+    { op: 'add', path: '/spec/source/helm/valueFiles', value: ['v.yaml'] },
+    { op: 'add', path: '/spec/source/helm/parameters', value: [{ name: 'p' }] }
+  ]);
+});
+
+// Review 3: on a multi-source application the per-field tests pass against whichever source
+// sits at the index, so two charts holding the same image.tag would let a reorder retarget the
+// write. The identity fields of the source as read are tested first.
+test('buildPatchOps pins the identity of the indexed source on a multi-source application', () => {
+  const before = {
+    repoURL: 'https://charts.example.com',
+    chart: 'web',
+    targetRevision: '1.2.3',
+    helm: { parameters: [{ name: 'image.tag', value: 'v1' }] }
+  };
+  const after = { ...before, helm: { parameters: [{ name: 'image.tag', value: 'v2' }] } };
+  const ops = buildPatchOps(2, before, after, [
+    {
+      field: 'helm.parameters',
+      op: 'set',
+      key: 'image.tag',
+      from: { name: 'image.tag', value: 'v1' },
+      to: { name: 'image.tag', value: 'v2' }
+    }
+  ]);
+  assert.deepEqual(ops, [
+    { op: 'test', path: '/spec/sources/2/repoURL', value: 'https://charts.example.com' },
+    { op: 'test', path: '/spec/sources/2/chart', value: 'web' },
+    {
+      op: 'test',
+      path: '/spec/sources/2/helm/parameters',
+      value: [{ name: 'image.tag', value: 'v1' }]
+    },
+    {
+      op: 'add',
+      path: '/spec/sources/2/helm/parameters',
+      value: [{ name: 'image.tag', value: 'v2' }]
+    }
+  ]);
+  // targetRevision is not identity — a concurrent bump of it must not fail the patch.
+  assert.equal(
+    ops.some((op) => op.path.endsWith('/targetRevision')),
+    false
+  );
+  // A single-source application has nothing to reorder.
+  const single = buildPatchOps(undefined, before, after, [
+    { field: 'helm.parameters', op: 'set', key: 'image.tag', from: null, to: null }
+  ]);
+  assert.equal(
+    single.some((op) => op.path.endsWith('/repoURL')),
+    false
+  );
+});
+
+// Review 5: valuesObject outranks values in Argo CD, so a values write next to an existing
+// valuesObject renders nothing new.
+test('valuesShadowedByObject flags values set while the merged source keeps a valuesObject', () => {
+  const withObject = { helm: { valuesObject: { a: 1 }, values: 'b: 2' } };
+  assert.equal(valuesShadowedByObject(withObject, { values: 'b: 2' }), true);
+  // An empty valuesObject still outranks values.
+  assert.equal(valuesShadowedByObject({ helm: { valuesObject: {} } }, { values: 'b: 2' }), true);
+  // Unset in the same call: the merged source no longer has it.
+  assert.equal(valuesShadowedByObject({ helm: { values: 'b: 2' } }, { values: 'b: 2' }), false);
+  // Not setting values at all is not this case.
+  assert.equal(valuesShadowedByObject(withObject, { parameters: [] }), false);
+  assert.equal(valuesShadowedByObject(withObject, undefined), false);
+});
+
+// Review 6: emptying an existing valuesObject to {} must write {}, not remove the field — an
+// empty valuesObject still outranks values, so a remove would bring an old values back.
+test('buildPatchOps writes an emptied existing valuesObject as {} instead of removing it', () => {
+  const original = { helm: { valuesObject: { a: 1 }, values: 'old: 1' } };
+  const { source, changes } = applyParameterOverrides(original, { helm: { valuesObject: {} } });
+  assert.deepEqual(buildPatchOps(undefined, original, source, changes), [
+    { op: 'test', path: '/spec/source/helm/valuesObject', value: { a: 1 } },
+    { op: 'add', path: '/spec/source/helm/valuesObject', value: {} }
+  ]);
+  // unset is still how it is removed.
+  const unset = applyParameterOverrides(original, { unset: { helm: { valuesObject: true } } });
+  assert.deepEqual(buildPatchOps(undefined, original, unset.source, unset.changes), [
+    { op: 'test', path: '/spec/source/helm/valuesObject', value: { a: 1 } },
+    { op: 'remove', path: '/spec/source/helm/valuesObject' }
+  ]);
+});
+
+// Review 7: both of these used to record a change, and so a spec write, on every call.
+test('applyHelmOverrides compares valuesObject independent of key order', () => {
+  const helm = { valuesObject: { a: 1, nested: { x: 1, y: [1, 2] } } };
+  const { changes } = applyHelmOverrides(
+    helm,
+    { valuesObject: { nested: { y: [1, 2], x: 1 }, a: 1 } },
+    undefined
+  );
+  assert.deepEqual(changes, []);
+  // Array order still matters.
+  const reordered = applyHelmOverrides(
+    helm,
+    { valuesObject: { a: 1, nested: { x: 1, y: [2, 1] } } },
+    undefined
+  );
+  assert.equal(reordered.changes.length, 1);
+});
+
+test('applyHelmOverrides treats forceString: false and an empty value as the omitted defaults', () => {
+  // Argo CD tags both omitempty, so this is how the API returns { forceString: false, value: '' }.
+  const helm = { parameters: [{ name: 'a', value: '1' }, { name: 'b' }] };
+  const { helm: next, changes } = applyHelmOverrides(
+    helm,
+    {
+      parameters: [
+        { name: 'a', value: '1', forceString: false },
+        { name: 'b', value: '' }
+      ]
+    },
+    undefined
+  );
+  assert.deepEqual(changes, []);
+  assert.deepEqual(next, helm);
+  // A real forceString flip is still a change.
+  const flipped = applyHelmOverrides(
+    helm,
+    { parameters: [{ name: 'a', value: '1', forceString: true }] },
+    undefined
+  );
+  assert.equal(flipped.changes.length, 1);
+});
+
+// Review 8: unsetting the last kustomize image and setting a helm parameter in one call left
+// kustomize: {} beside helm, which ExplicitType() counts as a second type.
+test('applyParameterOverrides drops an emptied block when the source switches type', () => {
+  const original = { repoURL: 'r', kustomize: { images: ['nginx:1'] } };
+  const { source, changes } = applyParameterOverrides(original, {
+    unset: { kustomize: { images: ['nginx'] } },
+    helm: { parameters: [{ name: 'a', value: '1' }] }
+  });
+  assert.equal(source.kustomize, undefined);
+  assert.deepEqual(sourceTypesOf(source), ['helm']);
+  assert.deepEqual(changes.at(-1), {
+    field: 'kustomize',
+    op: 'unset',
+    from: { images: ['nginx:1'] }
+  });
+  assert.deepEqual(buildPatchOps(undefined, original, source, changes), [
+    { op: 'test', path: '/spec/source', value: original },
+    { op: 'add', path: '/spec/source/helm', value: { parameters: [{ name: 'a', value: '1' }] } },
+    { op: 'test', path: '/spec/source/kustomize', value: { images: ['nginx:1'] } },
+    { op: 'remove', path: '/spec/source/kustomize' }
+  ]);
+});
+
+test('applyParameterOverrides leaves an emptied block alone when no other type remains', () => {
+  // Nothing to switch to: pruning would be a write this call did not ask for.
+  const original = { repoURL: 'r', kustomize: { images: ['nginx:1'] } };
+  const { source } = applyParameterOverrides(original, {
+    unset: { kustomize: { images: ['nginx'] } }
+  });
+  assert.deepEqual(source.kustomize, {});
+});
+
+test('sourceTypesOf counts directory and plugin on presence', () => {
+  assert.deepEqual(sourceTypesOf({ helm: { values: 'a' }, directory: { recurse: true } }), [
+    'helm',
+    'directory'
+  ]);
+  assert.deepEqual(sourceTypesOf({ kustomize: { namePrefix: 'x' }, plugin: {} }), [
+    'kustomize',
+    'plugin'
+  ]);
+  assert.deepEqual(sourceTypesOf({ helm: {}, kustomize: {} }), []);
+});
+
+// Review 9: Argo CD's Match() cuts both strings at the INCOMING image's delimiter.
+test('kustomizeImageMatches takes the delimiter from the incoming image', () => {
+  // The CLI appends this one: cut at "=", "nginx:1" stays whole.
+  assert.equal(kustomizeImageMatches('nginx:1', 'nginx=mirror/nginx:2'), false);
+  // Own-delimiter keys would have called both of these "nginx".
+  assert.equal(kustomizeImageKey('nginx:1'), kustomizeImageKey('nginx=mirror/nginx:2'));
+  // And the reverse direction does match: an "=" entry is replaced by another "=" entry.
+  assert.equal(kustomizeImageMatches('nginx=mirror/nginx:2', 'nginx=other/nginx:3'), true);
+  assert.equal(kustomizeImageMatches('nginx:1.2', 'nginx:1.3'), true);
+  // An incoming image with no delimiter falls back to ":" and matches a tagged entry.
+  assert.equal(kustomizeImageMatches('nginx:1.2', 'nginx'), true);
+  // The two documented consequences are unchanged.
+  assert.equal(kustomizeImageMatches('nginx:1.2', 'nginx@sha256:abc'), false);
+  assert.equal(kustomizeImageMatches('localhost:5000/redis:1.0', 'localhost:5000/nginx:1.2'), true);
+});
+
+test('applyKustomizeOverrides appends an "=" image beside a tagged entry, as the CLI does', () => {
+  const { kustomize, changes } = applyKustomizeOverrides(
+    { images: ['nginx:1'] },
+    { images: ['nginx=mirror/nginx:2'] },
+    undefined
+  );
+  assert.deepEqual(kustomize?.images, ['nginx:1', 'nginx=mirror/nginx:2']);
+  assert.deepEqual(changes, [
+    { field: 'kustomize.images', op: 'set', key: 'nginx', from: null, to: 'nginx=mirror/nginx:2' }
+  ]);
 });

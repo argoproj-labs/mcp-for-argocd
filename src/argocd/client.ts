@@ -11,7 +11,7 @@ import {
   V1alpha1ClusterList,
   V1alpha1AppProject
 } from '../types/argocd-types.js';
-import type { PatchOp } from '../shared/parameters.js';
+import type { PatchOp, TrackingSettings } from '../shared/parameters.js';
 import { HttpClient } from './http.js';
 
 export class ArgoCDClient {
@@ -88,6 +88,20 @@ export class ArgoCDClient {
       queryParams
     );
     return body;
+  }
+
+  // Only the two fields set_application_parameters reads to judge whether an override will
+  // survive: which label key Argo CD tracks applications under, and whether it tracks by label,
+  // annotation or both. The shared request() does not check response.ok, so a failed call
+  // yields an error body with neither field — which callers must treat as "unknown".
+  public async getTrackingSettings(): Promise<TrackingSettings> {
+    const { body } = await this.client.get<{ appLabelKey?: unknown; trackingMethod?: unknown }>(
+      '/api/v1/settings'
+    );
+    return {
+      appLabelKey: typeof body?.appLabelKey === 'string' ? body.appLabelKey : undefined,
+      trackingMethod: typeof body?.trackingMethod === 'string' ? body.trackingMethod : undefined
+    };
   }
 
   public async getAppProject(projectName: string) {

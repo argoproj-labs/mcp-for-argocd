@@ -103,12 +103,14 @@ export const HelmOverridesSchema = z
     values: z
       .string()
       .optional()
-      .describe('Inline Helm values as a YAML string. Replaces any existing value.'),
+      .describe(
+        'Inline Helm values as a YAML string. Replaces any existing value. Refused when the application already has valuesObject, which Argo CD renders in preference to values; pass unset.helm.valuesObject in the same call to switch.'
+      ),
     valuesObject: z
       .record(z.unknown())
       .optional()
       .describe(
-        'Inline Helm values as an object. Replaces any existing value. Cannot be combined with "values".'
+        'Inline Helm values as an object. Replaces any existing value. Cannot be combined with "values". Takes precedence over "values" even when empty, so {} is written as {}; use unset.helm.valuesObject to remove it.'
       )
   })
   .refine((v) => !(v.values !== undefined && v.valuesObject !== undefined), {
@@ -121,7 +123,7 @@ export const KustomizeOverridesSchema = z.object({
     .array(z.string().min(1))
     .optional()
     .describe(
-      'Kustomize image overrides to upsert, e.g. "nginx:1.2", "old=new:tag", "nginx@sha256:...". Matched on the name before the first of "=", ":", "@" occurring anywhere, in that priority order — so "nginx@sha256:abc" is matched on "nginx@sha256", meaning a digest override is added alongside a tagged entry for the same repository rather than replacing it, and with no "=" present, "localhost:5000/nginx:1.2" is matched on "localhost".'
+      'Kustomize image overrides to upsert, e.g. "nginx:1.2", "old=new:tag", "nginx@sha256:...". Matched as Argo CD matches them: the delimiter is the first of "=", ":", "@" occurring anywhere in the image you send, in that priority order, and both your image and each existing entry are cut at it — so "nginx=mirror/nginx:2" is added alongside an existing "nginx:1", "nginx@sha256:abc" is cut at ":" to "nginx@sha256" and is added alongside a tagged entry for the same repository rather than replacing it, and "localhost:5000/nginx:1.2" is cut at ":" to "localhost".'
     ),
   replicas: z
     .array(

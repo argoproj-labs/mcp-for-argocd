@@ -40,6 +40,9 @@ export type AppSource = {
   repoURL?: string;
   helm?: HelmBlock;
   kustomize?: KustomizeBlock;
+  // Not modelled by this feature, but they count toward the source's single type.
+  directory?: unknown;
+  plugin?: unknown;
   [key: string]: unknown;
 };
 
@@ -140,7 +143,28 @@ export const resolveTargetSource = (spec: AppSpec, sourceIndex?: number): AppSou
   return sources[sourceIndex];
 };
 
-const sameValue = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+// Structural equality that ignores object key order. Argo CD stores valuesObject as a raw JSON
+// tree, so the same values can come back with their keys in a different order than a caller
+// sends them; comparing serializations directly would call that a change and rewrite the spec
+// on every call. Array order is kept: it is meaningful for every list this feature touches.
+const canonical = (value: unknown): unknown => {
+  if (Array.isArray(value)) {
+    return value.map(canonical);
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return Object.keys(record)
+      .sort()
+      .reduce<Record<string, unknown>>((sorted, key) => {
+        sorted[key] = canonical(record[key]);
+        return sorted;
+      }, {});
+  }
+  return value;
+};
+
+const sameValue = (a: unknown, b: unknown): boolean =>
+  JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 
 // Label and annotation keys come from the caller, and "toString", "valueOf",
 // "constructor" and "hasOwnProperty" are all valid Kubernetes names — so `key in map`
@@ -149,29 +173,42 @@ const sameValue = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSO
 const hasOwn = (obj: Record<string, string>, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(obj, key);
 
-// Mirrors Argo CD's KustomizeImage.Match/delim: the delimiter is chosen by
-// priority across the whole string — the first of "=", ":", "@" found anywhere
-// wins — and the key is everything before its first occurrence. That is not "the
-// first delimiter character in the string": "localhost:5000/nginx=repo:1.0" keys
-// on "localhost:5000/nginx", not "localhost", because "=" outranks ":".
+// Mirrors Argo CD's KustomizeImage.delim: the delimiter is chosen by priority across the
+// whole string — the first of "=", ":", "@" found anywhere wins — falling back to ":".
+const kustomizeImageDelim = (image: string): string =>
+  ['=', ':', '@'].find((delim) => image.indexOf(delim) !== -1) ?? ':';
+
+const cutAt = (value: string, delim: string): string => {
+  const idx = value.indexOf(delim);
+  return idx === -1 ? value : value.slice(0, idx);
+};
+
+// The name an image entry is reported under, and the name `unset.kustomize.images` matches
+// against: everything before the entry's own delimiter. That is what `argocd app unset
+// --kustomize-image` compares, because its Match() call takes the delimiter from the stored
+// entry. "localhost:5000/nginx=repo:1.0" keys on "localhost:5000/nginx", not "localhost",
+// because "=" outranks ":".
+export const kustomizeImageKey = (image: string): string =>
+  cutAt(image, kustomizeImageDelim(image));
+
+// Mirrors Argo CD's KustomizeImage.Match as MergeImage calls it, existing.Match(incoming): the
+// delimiter is taken from the INCOMING image and both strings are cut on it. Keying each side
+// on its own delimiter is not the same thing — with "nginx:1" stored, the CLI appends
+// "nginx=mirror/nginx:2" (cutting "nginx:1" on "=" leaves the whole string), while comparing
+// own-delimiter keys would call both "nginx" and replace the stored entry.
 //
-// Two consequences look like bugs and are not. Both follow from ":" outranking
-// "@", and both are what `argocd app set --kustomize-image` already does, so
-// please do not "fix" them here — a key that disagrees with Argo CD's Match()
-// would make this tool and the CLI produce different images lists from the same
-// input. If the behavior should change, it changes upstream in Argo CD.
+// Two consequences look like bugs and are not; both are what `argocd app set
+// --kustomize-image` does, so please do not "fix" them here — a matcher that disagrees with
+// Argo CD's would make this tool and the CLI produce different images lists from the same
+// input.
 //
-//   - A ported image with no "=", "localhost:5000/nginx:1.2", keys on "localhost".
-//   - A digest image, "nginx@sha256:abc", keys on "nginx@sha256" — so retagging
-//     "nginx:1.2" to a digest appends a second entry instead of replacing it.
-export const kustomizeImageKey = (image: string): string => {
-  for (const delim of ['=', ':', '@']) {
-    const idx = image.indexOf(delim);
-    if (idx !== -1) {
-      return image.slice(0, idx);
-    }
-  }
-  return image;
+//   - An incoming ported image with no "=", "localhost:5000/nginx:1.2", cuts on ":" and so
+//     matches any stored "localhost:..." entry.
+//   - An incoming digest image, "nginx@sha256:abc", cuts on ":" to "nginx@sha256" — so
+//     retagging "nginx:1.2" to a digest appends a second entry instead of replacing it.
+export const kustomizeImageMatches = (existing: string, incoming: string): boolean => {
+  const delim = kustomizeImageDelim(incoming);
+  return cutAt(existing, delim) === cutAt(incoming, delim);
 };
 
 // Every helper below returns its input untouched when it recorded no change, so the
@@ -185,21 +222,28 @@ export const kustomizeImageKey = (image: string): string => {
 
 // `isEqual` replaces the default structural comparison when a field's wire format makes two
 // encodings of the same value compare unequal — a replica count is an IntOrString, so 3 and
-// '3' mean the same thing. It settles only the did-this-entry-change question: keying still
-// goes through `keyOf`, and the value stored is the caller's `item`, never a normalized one.
+// '3' mean the same thing. It settles only the did-this-entry-change question: the value
+// stored is the caller's `item`, never a normalized one.
+//
+// `matches` replaces key equality when deciding which existing entry an incoming one
+// replaces. Kustomize images need it, because Argo CD's match is not "same key on both
+// sides" (see kustomizeImageMatches). `keyOf` still names the entry in the change list.
 export const upsertKeyed = <T>(
   list: T[] | undefined,
   incoming: T[],
   keyOf: (item: T) => string,
   field: string,
   changes: ParameterChange[],
-  isEqual?: (a: T, b: T) => boolean
+  isEqual?: (a: T, b: T) => boolean,
+  matches?: (existing: T, item: T) => boolean
 ): T[] | undefined => {
   const before = changes.length;
   const result = [...(list ?? [])];
   for (const item of incoming) {
     const key = keyOf(item);
-    const idx = result.findIndex((existing) => keyOf(existing) === key);
+    const idx = result.findIndex((existing) =>
+      matches ? matches(existing, item) : keyOf(existing) === key
+    );
     if (idx === -1) {
       result.push(item);
       changes.push({ field, op: 'set', key, from: null, to: item });
@@ -328,6 +372,15 @@ export const removeMapKeys = (
 // replica's key is.
 const nameKey = (item: { name?: string }): string => item.name ?? '';
 
+// Argo CD's HelmParameter tags value and forceString omitempty, so a parameter read back from
+// the API has no forceString when it is false and no value when it is ''. Comparing the caller's
+// `{ forceString: false }` structurally against that would record a change and write on every
+// call. Only the comparison normalizes; the entry written is the caller's.
+const sameHelmParameter = (a: HelmParameter, b: HelmParameter): boolean =>
+  nameKey(a) === nameKey(b) &&
+  (a.value ?? '') === (b.value ?? '') &&
+  Boolean(a.forceString) === Boolean(b.forceString);
+
 // Delete the key rather than assigning undefined. Every helper above returns its input
 // untouched when it recorded no change, so that a no-op merge yields a block identical to
 // the source one — and an own key holding undefined would break that: it still shows up in
@@ -404,7 +457,14 @@ export const applyHelmOverrides = (
       assign(
         next,
         'parameters',
-        upsertKeyed(next.parameters, set.parameters, nameKey, 'helm.parameters', changes)
+        upsertKeyed(
+          next.parameters,
+          set.parameters,
+          nameKey,
+          'helm.parameters',
+          changes,
+          sameHelmParameter
+        )
       );
     }
     if (set.fileParameters) {
@@ -525,7 +585,15 @@ export const applyKustomizeOverrides = (
       assign(
         next,
         'images',
-        upsertKeyed(next.images, set.images, kustomizeImageKey, 'kustomize.images', changes)
+        upsertKeyed(
+          next.images,
+          set.images,
+          kustomizeImageKey,
+          'kustomize.images',
+          changes,
+          undefined,
+          kustomizeImageMatches
+        )
       );
     }
     if (set.replicas) {
@@ -608,8 +676,44 @@ export const applyParameterOverrides = (
   assign(next, 'kustomize', kustomizeResult.kustomize);
   changes.push(...kustomizeResult.changes);
 
+  // A write that leaves an emptied helm or kustomize block beside a source of another type
+  // drops the empty block. Argo CD's ExplicitType() counts a block by presence (a non-nil
+  // pointer), not by content, so `kustomize: {}` next to a helm block is two types and the
+  // patch is rejected — the shape left behind by unsetting the last image and setting a helm
+  // parameter in one call. Only done when this call writes anyway: pruning on its own would be
+  // a spec write, and on an auto-sync application every spec write is a deploy.
+  if (changes.length > 0 && sourceTypesOf(next).length > 0) {
+    for (const block of ['helm', 'kustomize'] as const) {
+      if (next[block] != null && !isNonEmptyBlock(next[block])) {
+        changes.push({ field: block, op: 'unset', from: source[block] ?? null });
+        delete next[block];
+      }
+    }
+  }
+
   return { source: next, changes };
 };
+
+// The types a source would be rendered as, in Argo CD's terms. helm and kustomize count when
+// they hold anything (an emptied one is pruned before the write, see applyParameterOverrides);
+// directory and plugin count on presence, because this tool never writes them and so cannot
+// prune them, and ExplicitType() counts them on presence too.
+export const sourceTypesOf = (source: AppSource): string[] =>
+  [
+    isNonEmptyBlock(source.helm) ? 'helm' : undefined,
+    isNonEmptyBlock(source.kustomize) ? 'kustomize' : undefined,
+    source.directory != null ? 'directory' : undefined,
+    source.plugin != null ? 'plugin' : undefined
+  ].filter((type): type is string => type !== undefined);
+
+// Argo CD's ValuesYAML() renders valuesObject whenever it is set — even `{}` — and only falls
+// back to the values string when it is absent. A call that sets `values` on a source whose
+// merged helm block still has a valuesObject therefore changes nothing that renders, and would
+// report applied: true for it.
+export const valuesShadowedByObject = (
+  merged: AppSource,
+  helmSet: HelmOverrides | undefined
+): boolean => helmSet?.values !== undefined && merged.helm?.valuesObject != null;
 
 export type PatchOp = { op: 'test' | 'add' | 'remove'; path: string; value?: unknown };
 
@@ -646,13 +750,27 @@ export const isNonEmptyBlock = (block: unknown): boolean =>
 // not exist at read time, where a per-field op would fail because RFC 6902 `add`
 // cannot create intermediate paths.
 //
-// Each changed field that existed at read time gets a `test` op carrying its
-// read-time value, so a concurrent write to that same field aborts the patch
-// instead of being silently dropped from our merge. The `test` op deliberately
-// targets the field itself and never /metadata/resourceVersion: the application
-// controller writes status continuously, so a resourceVersion compare-and-swap
-// would fail on unrelated activity — and fail hardest on a Progressing app, which
-// is exactly when changing a parameter is most urgent.
+// Compare-and-swap, without /metadata/resourceVersion: the application controller
+// writes status continuously, so a resourceVersion CAS would fail on unrelated
+// activity — and fail hardest on a Progressing app, which is exactly when changing a
+// parameter is most urgent. Instead every write is guarded by a `test` op on the
+// narrowest thing whose read-time value it depends on:
+//
+//   - a changed field that existed at read time: that field;
+//   - a field that did not exist (an `add` that creates it): the enclosing block, since
+//     RFC 6902 cannot test for absence and someone may have created the field since;
+//   - a block that did not exist (an `add` of the whole block): the source itself, for
+//     the same reason one level up;
+//   - a block being removed whole: that block;
+//   - on a multi-source application, the identity fields of the indexed source, so a
+//     reorder of spec.sources between the read and the patch cannot make the remaining
+//     tests pass against a different source that happens to hold the same values.
+//
+// The tests cover the window from the read to the patch evaluation. Argo CD then writes
+// the patched spec with its own conflict retry, which re-applies the patched spec rather
+// than the patch; that window is server-side and not reachable from here.
+const SOURCE_IDENTITY_FIELDS = ['repoURL', 'chart', 'path', 'ref', 'name'] as const;
+
 export const buildPatchOps = (
   sourceIndex: number | undefined,
   before: AppSource,
@@ -665,8 +783,21 @@ export const buildPatchOps = (
 
   const basePath = sourceIndex === undefined ? '/spec/source' : `/spec/sources/${sourceIndex}`;
   const ops: PatchOp[] = [];
+  let sourceTested = false;
 
   for (const block of ['helm', 'kustomize'] as const) {
+    const blockBefore = before[block] as Record<string, unknown> | undefined;
+    const blockAfter = after[block] as Record<string, unknown> | undefined;
+    const blockPath = `${basePath}/${block}`;
+
+    // A block present at read time and pruned by the merge (see applyParameterOverrides) is
+    // removed whole, so no empty block is left behind for ExplicitType() to count.
+    if (blockBefore != null && blockAfter === undefined) {
+      ops.push({ op: 'test', path: blockPath, value: blockBefore });
+      ops.push({ op: 'remove', path: blockPath });
+      continue;
+    }
+
     // One op pair per changed field, not one per change: two parameters set on the same
     // field are one write, and a second `test` op for it would compare the read-time value
     // against what the first op just wrote and fail.
@@ -681,9 +812,6 @@ export const buildPatchOps = (
       continue;
     }
 
-    const blockBefore = before[block] as Record<string, unknown> | undefined;
-    const blockAfter = after[block] as Record<string, unknown> | undefined;
-
     if (!blockBefore) {
       // Every field of a block that did not exist is absent at read time, so the empty-value
       // rule below applies to all of them at once: an empty field is already the state on the
@@ -696,18 +824,33 @@ export const buildPatchOps = (
         }
       }
       if (Object.keys(value).length > 0) {
-        ops.push({ op: 'add', path: `${basePath}/${block}`, value });
+        // The block was absent at read time; if someone has since created it (setting
+        // helm.releaseName, say), this `add` would replace their block. The source is the
+        // nearest thing that exists to test.
+        if (!sourceTested) {
+          ops.push({ op: 'test', path: basePath, value: before });
+          sourceTested = true;
+        }
+        ops.push({ op: 'add', path: blockPath, value });
       }
       continue;
     }
 
+    const blockOps: PatchOp[] = [];
+    let blockNeedsTest = false;
     for (const field of touchedFields) {
-      const path = `${basePath}/${block}/${field}`;
+      const path = `${blockPath}/${field}`;
       // Own-property check rather than `in`: the same reason hasOwn exists above, kept here
       // so a field name can never resolve through Object.prototype.
       const existed = Object.prototype.hasOwnProperty.call(blockBefore, field);
       const nextValue = blockAfter?.[field];
-      const emptied = isEmptyValue(nextValue);
+      // valuesObject is the one field whose empty container is a live value: Argo CD renders
+      // `{}` instead of the values string, so emptying an existing valuesObject to `{}` must
+      // write `{}`, not remove it and let an old inline `values` back into use. Removal is
+      // what unset.helm.valuesObject is for. A `{}` where there was no valuesObject is still
+      // skipped below, as for any other field.
+      const emptied =
+        field === 'valuesObject' && existed ? nextValue === undefined : isEmptyValue(nextValue);
       // Absent at read time and still empty — the state the caller asked for is already
       // the state on the server, and a `remove` op would fail the whole patch because
       // RFC 6902 requires the target location to exist.
@@ -715,17 +858,44 @@ export const buildPatchOps = (
         continue;
       }
       if (existed) {
-        ops.push({ op: 'test', path, value: blockBefore[field] });
+        blockOps.push({ op: 'test', path, value: blockBefore[field] });
+      } else {
+        blockNeedsTest = true;
       }
-      ops.push(emptied ? { op: 'remove', path } : { op: 'add', path, value: nextValue });
+      blockOps.push(emptied ? { op: 'remove', path } : { op: 'add', path, value: nextValue });
     }
+    if (blockNeedsTest) {
+      ops.push({ op: 'test', path: blockPath, value: blockBefore });
+    }
+    ops.push(...blockOps);
+  }
+
+  if (ops.length > 0 && sourceIndex !== undefined && !sourceTested) {
+    const identity = SOURCE_IDENTITY_FIELDS.filter((field) => before[field] !== undefined).map(
+      (field): PatchOp => ({ op: 'test', path: `${basePath}/${field}`, value: before[field] })
+    );
+    // A source with none of the identity fields can only be pinned by its whole value.
+    ops.unshift(
+      ...(identity.length > 0 ? identity : [{ op: 'test' as const, path: basePath, value: before }])
+    );
   }
 
   return ops;
 };
 
+// One piece of evidence about what manages this application, as found on its metadata.
+// `value` is the name the signal points at: the ApplicationSet for an owner reference, the
+// application named by the tracking id or the instance label otherwise.
+export type TrackingSignal = {
+  source: 'ownerReference' | 'trackingAnnotation' | 'instanceLabel';
+  key: string;
+  value: string;
+};
+
+// durable is 'unknown' when the evidence cannot settle it either way; `note` says why.
 export type Durability = {
-  durable: boolean;
+  durable: boolean | 'unknown';
+  signals: TrackingSignal[];
   managedBy?: { kind: string; name: string };
   note?: string;
 };
@@ -741,8 +911,20 @@ export type DurabilityInput = {
   };
 };
 
-const TRACKING_LABEL = 'app.kubernetes.io/instance';
+// The two Argo CD settings that decide which tracking signals it writes: from GET
+// /api/v1/settings. Absent when they could not be read.
+export type TrackingSettings = {
+  appLabelKey?: string;
+  trackingMethod?: string;
+};
+
+const DEFAULT_TRACKING_LABEL = 'app.kubernetes.io/instance';
 const TRACKING_ANNOTATION = 'argocd.argoproj.io/tracking-id';
+
+const tracksByLabel = (method: string | undefined): boolean =>
+  method === 'label' || method === 'annotation+label';
+const tracksByAnnotation = (method: string | undefined): boolean =>
+  method === 'annotation' || method === 'annotation+label';
 
 // Report whether a parameter override written to this application will survive.
 //
@@ -755,57 +937,93 @@ const TRACKING_ANNOTATION = 'argocd.argoproj.io/tracking-id';
 // This warns rather than refusing. A generated application's override does survive when the
 // parent ApplicationSet sets ignoreApplicationDifferences for the path, and that cannot be seen
 // from the application alone, so refusing would break the setups that got this right.
-export const detectDurability = (app: DurabilityInput): Durability => {
+//
+// Signals, strongest first:
+//   - An ApplicationSet owner reference. The ApplicationSet controller always creates the
+//     application in its own namespace, so the owner reference is always allowed and present.
+//   - The tracking id annotation, which only Argo CD writes, naming another application.
+//   - The instance label naming another application. Weak: a Helm chart can set
+//     app.kubernetes.io/instance to its release name, which need not be any application, and
+//     Argo CD only overwrites the label with the managing application's name when it tracks by
+//     label. So the label is trusted only when the settings say Argo CD tracks by label, and
+//     read under the configured application.instanceLabelKey rather than the default key.
+//
+// A value naming this application itself is Argo CD tracking its own resources, not external
+// management: an application that manages the namespace it lives in appears in its own
+// resource set.
+//
+// "No signal" is only conclusive when the settings show where a parent would have left one:
+// with annotation tracking the annotation would be there, with label tracking the configured
+// label would. Without the settings, a parent tracking by a custom instanceLabelKey cannot be
+// ruled out, so the verdict is 'unknown' rather than a reassuring true.
+export const detectDurability = (app: DurabilityInput, settings?: TrackingSettings): Durability => {
   const metadata = app.metadata;
+  const selfName = metadata?.name;
+  const labelKey = settings?.appLabelKey || DEFAULT_TRACKING_LABEL;
+  const method = settings?.trackingMethod || undefined;
+  const signals: TrackingSignal[] = [];
+
   const appSetOwner = metadata?.ownerReferences?.find((ref) => ref.kind === 'ApplicationSet');
+  if (appSetOwner) {
+    signals.push({
+      source: 'ownerReference',
+      key: 'ApplicationSet',
+      value: appSetOwner.name ?? ''
+    });
+  }
+  const trackingId = metadata?.annotations?.[TRACKING_ANNOTATION];
+  const annotationApp = trackingId?.split(':')[0];
+  if (annotationApp) {
+    signals.push({ source: 'trackingAnnotation', key: TRACKING_ANNOTATION, value: annotationApp });
+  }
+  const labelApp = metadata?.labels?.[labelKey];
+  if (labelApp) {
+    signals.push({ source: 'instanceLabel', key: labelKey, value: labelApp });
+  }
+
   // Checked first: an ApplicationSet-generated child also carries the tracking values of
   // whatever manages the ApplicationSet, and only this reason is actionable — the controller
   // reconciles the generated spec back to the template no matter what selfHeal is set to.
-  //
-  // Known gap, and the one most worth closing: this detection is owner-reference-based, and
-  // Kubernetes forbids a cross-namespace owner reference. Under the "ApplicationSets in any
-  // namespace" topology — an ApplicationSet in argocd generating applications into per-team
-  // namespaces — the generated application carries no owner reference, so it is reported durable
-  // when it is not. Argo CD may also label a generated application with its ApplicationSet's
-  // name, which would close the gap, but that key is in neither the generated types here nor
-  // anything verifiable from this repo, and reading a guessed key would invent behaviour. Left
-  // unhandled on purpose until the key can be cited for a targeted Argo CD version.
   if (appSetOwner) {
     return {
       durable: false,
+      signals,
       managedBy: { kind: 'ApplicationSet', name: appSetOwner.name ?? '' },
       note: 'This application is generated by an ApplicationSet, so the override will be reverted on the next reconcile unless that ApplicationSet leaves this path alone — usually ignoreApplicationDifferences for it, or an applicationsSync policy that does not update generated applications, such as create-only.'
     };
   }
 
-  // Argo CD names the application managing a resource twice over: in the tracking id
-  // annotation, whose value is "<app-name>:<group>/<kind>:<namespace>/<name>", and in the
-  // instance label. Both are consulted, because either can be the only one present and either
-  // can name a parent the other does not — the annotation first, since it carries the
-  // authoritative name while the label is a copy capped at 63 characters and can also be set
-  // by whatever chart rendered this manifest.
-  //
-  // A value naming this application itself is Argo CD tracking its own resources, not external
-  // management: an application that manages the namespace it lives in appears in its own
-  // resource set. Warning on that would flag ordinary applications as unsafe to write to.
-  //
-  // Two cases where the two values disagree resolve toward warning, deliberately: a label
-  // truncated at Kubernetes' 63-character limit stops comparing equal to a longer metadata.name,
-  // and a chart may set the instance label to something unrelated while the annotation names
-  // this application. Both name a parent that is not one. Neither is narrowed here, because
-  // doing so means reproducing Argo CD's truncation rule or guessing at a chart's intent from
-  // the application alone — and the direction is the safe one either way: a warning the caller
-  // can evaluate costs a second look, while a missed one is a change that disappears silently.
-  const trackingId = metadata?.annotations?.[TRACKING_ANNOTATION];
-  const trackers = [trackingId?.split(':')[0], metadata?.labels?.[TRACKING_LABEL]];
-  const tracker = trackers.find((candidate) => candidate && candidate !== metadata?.name);
-  if (tracker) {
+  if (annotationApp && annotationApp !== selfName) {
     return {
       durable: false,
-      managedBy: { kind: 'Application', name: tracker },
-      note: `This application is managed by the parent application "${tracker}", so the override will be reverted on the next reconcile if that application has selfHeal enabled.`
+      signals,
+      managedBy: { kind: 'Application', name: annotationApp },
+      note: `This application is managed by the parent application "${annotationApp}", so the override will be reverted on the next reconcile if that application has selfHeal enabled.`
     };
   }
 
-  return { durable: true };
+  if (labelApp && labelApp !== selfName) {
+    if (tracksByLabel(method)) {
+      return {
+        durable: false,
+        signals,
+        managedBy: { kind: 'Application', name: labelApp },
+        note: `This application is managed by the parent application "${labelApp}", so the override will be reverted on the next reconcile if that application has selfHeal enabled.`
+      };
+    }
+    return {
+      durable: 'unknown',
+      signals,
+      note: `The ${labelKey} label names "${labelApp}", but Argo CD is not known to track by label here, and a Helm chart can set that label to its release name — so it may or may not name a parent application. If an application "${labelApp}" renders this one with selfHeal enabled, the override will be reverted on the next reconcile.`
+    };
+  }
+
+  if (tracksByAnnotation(method) || tracksByLabel(method)) {
+    return { durable: true, signals };
+  }
+  return {
+    durable: 'unknown',
+    signals,
+    note: "No ApplicationSet owner reference or parent-application tracking value was found, but Argo CD's tracking settings could not be read, so a parent application tracking by a custom application.instanceLabelKey cannot be ruled out."
+  };
 };

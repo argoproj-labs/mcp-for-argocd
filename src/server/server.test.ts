@@ -194,10 +194,49 @@ test('with no default token, an overridden URL still resolves only from the regi
 type PatchCall = { name: string; ops: PatchOp[]; options?: { appNamespace?: string } };
 type GetCall = { name: string; namespace?: string };
 
+// A minimal RFC 6902 applier covering the three ops the tool sends, so the stub returns
+// what Argo CD would: the application after the patch. A failed `test` throws with
+// json-patch's wording, the same way the server would reject the patch, which makes every
+// handler test also check that the CAS ops it builds hold against the application it read.
+const applyJsonPatch = (doc: unknown, ops: PatchOp[]): unknown => {
+  const result = JSON.parse(JSON.stringify(doc));
+  for (const op of ops) {
+    const segments = op.path
+      .split('/')
+      .slice(1)
+      .map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'));
+    const last = segments.pop() as string;
+    let parent = result as Record<string, unknown>;
+    for (const segment of segments) {
+      parent = parent?.[segment] as Record<string, unknown>;
+    }
+    if (parent === undefined || parent === null) {
+      throw new Error(`stub: path ${op.path} has no parent`);
+    }
+    if (op.op === 'test') {
+      assert.deepEqual(parent[last], op.value, `testing value ${op.path} failed: test failed`);
+    } else if (op.op === 'add') {
+      parent[last] = JSON.parse(JSON.stringify(op.value));
+    } else {
+      assert.ok(Object.prototype.hasOwnProperty.call(parent, last), `stub: remove ${op.path}`);
+      delete parent[last];
+    }
+  }
+  return result;
+};
+
+// Annotation tracking: the Argo CD 3.x default, under which "no tracking value found" is a
+// conclusive durable: true. Tests about the other settings pass their own.
+const ANNOTATION_TRACKING = {
+  appLabelKey: 'app.kubernetes.io/instance',
+  trackingMethod: 'annotation'
+};
+
 const stubClient = (
   server: ReturnType<typeof createServer>,
   app: unknown,
-  onPatch?: () => void
+  onPatch?: () => void,
+  settings: unknown = ANNOTATION_TRACKING
 ): { gets: GetCall[]; patches: PatchCall[] } => {
   const gets: GetCall[] = [];
   const patches: PatchCall[] = [];
@@ -206,10 +245,16 @@ const stubClient = (
       gets.push({ name, namespace });
       return app;
     },
+    getTrackingSettings: async () => {
+      if (settings instanceof Error) {
+        throw settings;
+      }
+      return settings;
+    },
     patchApplication: async (name: string, ops: PatchOp[], options?: { appNamespace?: string }) => {
       patches.push({ name, ops, options });
       onPatch?.();
-      return app;
+      return applyJsonPatch(app, ops);
     }
   };
   return { gets, patches };
@@ -271,7 +316,7 @@ test('set_application_parameters upserts a helm parameter, patches once and repo
   assert.equal(payload.dryRun, false);
   assert.equal(payload.sourceIndex, null);
   assert.equal(payload.autoSyncEnabled, true);
-  assert.deepEqual(payload.durability, { durable: true });
+  assert.deepEqual(payload.durability, { durable: true, signals: [] });
   assert.deepEqual(payload.changes, [
     {
       field: 'helm.parameters',
@@ -409,6 +454,7 @@ test('set_application_parameters reports a non-durable ApplicationSet-generated 
   assert.equal(payload.applied, true);
   assert.equal(patches.length, 1);
   assert.deepEqual(patches[0].ops, [
+    { op: 'test', path: '/spec/source', value: { repoURL: 'r' } },
     {
       op: 'add',
       path: '/spec/source/helm',
@@ -454,6 +500,7 @@ test('set_application_parameters targets the requested source of a multi-source 
   assert.deepEqual(gets, [{ name: 'my-app', namespace: 'team-a' }]);
   assert.equal(patches.length, 1);
   assert.deepEqual(patches[0].ops, [
+    { op: 'test', path: '/spec/sources/1', value: { repoURL: 'https://git.example.com/values' } },
     {
       op: 'add',
       path: '/spec/sources/1/helm',
@@ -494,6 +541,8 @@ test('set_application_parameters treats sourceIndex 0 as an index, not an omitte
   assert.equal(payload.source.repoURL, 'https://git.example.com/chart');
   assert.equal(patches.length, 1);
   assert.deepEqual(patches[0].ops, [
+    // Identity of the indexed source, so a reorder of spec.sources fails the patch.
+    { op: 'test', path: '/spec/sources/0/repoURL', value: 'https://git.example.com/chart' },
     {
       op: 'test',
       path: '/spec/sources/0/helm/parameters',
@@ -582,6 +631,8 @@ test('set_application_parameters applies kustomize overrides', async () => {
   });
   assert.equal(patches.length, 1);
   assert.deepEqual(patches[0].ops, [
+    // commonLabels is new to the block, so the block as read is tested before the add.
+    { op: 'test', path: '/spec/source/kustomize', value: { images: ['nginx:1.1'] } },
     { op: 'test', path: '/spec/source/kustomize/images', value: ['nginx:1.1'] },
     { op: 'add', path: '/spec/source/kustomize/images', value: ['nginx:1.2'] },
     { op: 'add', path: '/spec/source/kustomize/commonLabels', value: { team: 'a' } }
@@ -663,13 +714,13 @@ test('set_application_parameters still allows unsetting one block of a source th
   assert.equal(result.isError, false);
   const payload = JSON.parse(textOf(result));
   assert.equal(payload.applied, true);
-  // The kustomize block is emptied, not removed: that is what makes the emptiness
-  // check the load-bearing part of the guard.
-  assert.deepEqual(payload.source.kustomize, {});
+  // The emptied kustomize block is removed whole rather than left as `{}`: Argo CD's
+  // ExplicitType() counts a block by presence, so `{}` beside helm is still two types.
+  assert.equal(payload.source.kustomize, undefined);
   assert.equal(patches.length, 1);
   assert.deepEqual(patches[0].ops, [
-    { op: 'test', path: '/spec/source/kustomize/images', value: ['nginx:1.1'] },
-    { op: 'remove', path: '/spec/source/kustomize/images' }
+    { op: 'test', path: '/spec/source/kustomize', value: { images: ['nginx:1.1'] } },
+    { op: 'remove', path: '/spec/source/kustomize' }
   ]);
 });
 
@@ -882,7 +933,11 @@ test('set_application_parameters describes the auto-sync, durability and dryRun 
   // at call time. The README is not.
   assert.match(description, /durable is true/i);
   assert.match(description, /owner reference/i);
-  assert.match(description, /namespace other than its own/i);
+  // The 'unknown' verdict and the two reasons for it. The cross-namespace caveat is gone on
+  // purpose: an ApplicationSet always generates applications into its own namespace.
+  assert.match(description, /durable is "unknown"/i);
+  assert.match(description, /instanceLabelKey/);
+  assert.doesNotMatch(description, /namespace other than its own/i);
   // dryRun is a local merge preview, not server-side validation.
   assert.match(description, /dryRun/);
   assert.match(description, /local preview/i);
@@ -987,4 +1042,185 @@ test('MCP_READ_ONLY gates write tools on a trimmed, case-folded "true" and nothi
   assert.equal(gatesWrites(' true '), true);
   assert.equal(gatesWrites('1'), false);
   assert.equal(gatesWrites(''), false);
+});
+
+// ---------------------------------------------------------------------------
+// Review follow-ups (PR #144)
+
+// Review 1: the MCP default annotations are readOnlyHint: true / destructiveHint: false, which
+// tells a client this tool is safe to run unprompted. Checked through a real tools/list round
+// trip, since that is what a client sees, and pinned to update_application's annotations.
+test('set_application_parameters is listed with the same safety annotations as update_application', async () => {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+  const server = withReadOnlyEnv(undefined, () => paramServer());
+  const client = new Client({ name: 'test', version: '0.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const { tools } = await client.listTools();
+    const byName = (name: string) => tools.find((tool) => tool.name === name);
+    const tool = byName('set_application_parameters');
+    assert.ok(tool, 'set_application_parameters is listed');
+    assert.equal(tool.annotations?.readOnlyHint, false);
+    assert.equal(tool.annotations?.destructiveHint, true);
+    assert.deepEqual(tool.annotations, byName('update_application')?.annotations);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+// Review 4: the per-field patch preserves a concurrent edit to a field it does not touch; the
+// response must show the application as written, not the local merge from the earlier read.
+test('set_application_parameters reports the source from the PATCH response', async () => {
+  const server = paramServer();
+  const read = {
+    metadata: { name: 'my-app' },
+    spec: {
+      source: {
+        repoURL: 'r',
+        helm: { releaseName: 'old', parameters: [{ name: 'image.tag', value: 'v1' }] }
+      }
+    }
+  };
+  (server as unknown as { argocdClient: unknown }).argocdClient = {
+    getApplication: async () => read,
+    getTrackingSettings: async () => ({ trackingMethod: 'annotation' }),
+    // Someone renamed the release between our GET and PATCH; the server kept it.
+    patchApplication: async () => ({
+      metadata: { name: 'my-app' },
+      spec: {
+        source: {
+          repoURL: 'r',
+          helm: { releaseName: 'new', parameters: [{ name: 'image.tag', value: 'v2' }] }
+        }
+      }
+    })
+  };
+
+  const result = await setParams(server, {
+    applicationName: 'my-app',
+    helm: { parameters: [{ name: 'image.tag', value: 'v2' }] }
+  });
+
+  assert.equal(result.isError, false);
+  const payload = JSON.parse(textOf(result));
+  assert.equal(payload.applied, true);
+  assert.equal(payload.source.helm.releaseName, 'new');
+});
+
+// Review 5: valuesObject outranks values, so this write would have changed nothing.
+test('set_application_parameters refuses helm.values while a valuesObject remains', async () => {
+  const server = paramServer();
+  const app = {
+    metadata: { name: 'my-app' },
+    spec: { source: { repoURL: 'r', helm: { valuesObject: { a: 1 } } } }
+  };
+  const { patches } = stubClient(server, app);
+
+  const refused = await setParams(server, {
+    applicationName: 'my-app',
+    helm: { values: 'a: 2' },
+    dryRun: true
+  });
+  assert.equal(refused.isError, true);
+  assert.match(textOf(refused), /unset\.helm\.valuesObject/);
+  assert.equal(patches.length, 0);
+
+  // Switching in one call works.
+  const switched = await setParams(server, {
+    applicationName: 'my-app',
+    helm: { values: 'a: 2' },
+    unset: { helm: { valuesObject: true } }
+  });
+  assert.equal(switched.isError, false);
+  assert.deepEqual(JSON.parse(textOf(switched)).source.helm, { values: 'a: 2' });
+});
+
+// Review 8: the one-call type switch now goes through, with the emptied block removed.
+test('set_application_parameters removes an emptied kustomize block when switching to helm', async () => {
+  const server = paramServer();
+  const { patches } = stubClient(server, {
+    metadata: { name: 'my-app' },
+    spec: { source: { repoURL: 'r', kustomize: { images: ['nginx:1'] } } }
+  });
+
+  const result = await setParams(server, {
+    applicationName: 'my-app',
+    unset: { kustomize: { images: ['nginx'] } },
+    helm: { parameters: [{ name: 'a', value: '1' }] }
+  });
+
+  assert.equal(result.isError, false);
+  const payload = JSON.parse(textOf(result));
+  assert.equal(payload.applied, true);
+  assert.equal(payload.source.kustomize, undefined);
+  assert.deepEqual(payload.source.helm, { parameters: [{ name: 'a', value: '1' }] });
+  assert.equal(patches.length, 1);
+});
+
+test('set_application_parameters refuses helm overrides on a directory- or plugin-type source', async () => {
+  for (const extra of [{ directory: { recurse: true } }, { plugin: { name: 'cmp' } }]) {
+    const server = paramServer();
+    const { patches } = stubClient(server, {
+      metadata: { name: 'my-app' },
+      spec: { source: { repoURL: 'r', ...extra } }
+    });
+    const result = await setParams(server, {
+      applicationName: 'my-app',
+      helm: { parameters: [{ name: 'a', value: '1' }] },
+      dryRun: true
+    });
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), new RegExp(`already has: ${Object.keys(extra)[0]}`));
+    assert.equal(patches.length, 0);
+  }
+});
+
+// Review 10: Argo CD's IsAutomatedSyncEnabled — present and not enabled: false.
+test('set_application_parameters reads autoSyncEnabled the way Argo CD does', async () => {
+  const cases: [unknown, boolean][] = [
+    [{ automated: {} }, true],
+    [{ automated: { enabled: true } }, true],
+    [{ automated: { enabled: false, prune: true } }, false],
+    [{}, false]
+  ];
+  for (const [syncPolicy, expected] of cases) {
+    const server = paramServer();
+    stubClient(server, {
+      metadata: { name: 'my-app' },
+      spec: { source: { repoURL: 'r' }, syncPolicy }
+    });
+    const result = await setParams(server, {
+      applicationName: 'my-app',
+      helm: { parameters: [{ name: 'a', value: '1' }] },
+      dryRun: true
+    });
+    assert.equal(JSON.parse(textOf(result)).autoSyncEnabled, expected, JSON.stringify(syncPolicy));
+  }
+});
+
+// Review 11: the tracking settings only inform the durability report, so a failure to read
+// them still lets the write go through, reported as unknown rather than durable.
+test('set_application_parameters reports durability unknown when the settings cannot be read', async () => {
+  const server = paramServer();
+  const { patches } = stubClient(
+    server,
+    { metadata: { name: 'my-app' }, spec: { source: { repoURL: 'r' } } },
+    undefined,
+    new Error('403 forbidden')
+  );
+
+  const result = await setParams(server, {
+    applicationName: 'my-app',
+    helm: { parameters: [{ name: 'a', value: '1' }] }
+  });
+
+  assert.equal(result.isError, false);
+  const payload = JSON.parse(textOf(result));
+  assert.equal(payload.applied, true);
+  assert.equal(payload.durability.durable, 'unknown');
+  assert.deepEqual(payload.durability.signals, []);
+  assert.equal(patches.length, 1);
 });

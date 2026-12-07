@@ -72,7 +72,7 @@ Values you list are upserted and values you do not list are kept. Removal is exp
 `unset`. Because `unset` is applied before the set values, one call can replace a list
 wholesale: unset the entries you no longer want and set the ones you do.
 
-Three behaviours worth knowing:
+Four behaviours worth knowing:
 
 - **On an application with an automated sync policy, this call deploys.** Argo CD picks up the
   spec change without any further request. The response reports `autoSyncEnabled` so you can
@@ -83,9 +83,16 @@ Three behaviours worth knowing:
   survives instead: for an ApplicationSet, that the ApplicationSet leaves this path alone —
   usually `ignoreApplicationDifferences` for it, or an `applicationsSync` policy that does not
   update generated applications, such as create-only; for a parent application, that `selfHeal`
-  is disabled. The write still happens; the report tells you whether it will last, as far as it
-  can see — detection reads owner references, so an ApplicationSet generating applications into a
-  namespace other than its own leaves no owner reference on them and they are reported durable.
+  is disabled. `signals` lists the evidence the verdict was drawn from (an ApplicationSet owner
+  reference, the `argocd.argoproj.io/tracking-id` annotation, the instance label). When
+  `durable` is `"unknown"`, that evidence cannot settle it: an instance label is only trusted
+  when Argo CD tracks by label, since a Helm chart can set `app.kubernetes.io/instance` to its
+  release name, and when Argo CD's tracking settings (`/api/v1/settings`) cannot be read, a
+  parent tracking by a custom `application.instanceLabelKey` cannot be ruled out. The write
+  still happens; the report tells you whether it will last, as far as it can see.
+- **`helm.values` is refused while the application has `helm.valuesObject`.** Argo CD renders
+  `valuesObject` in preference to `values` (even an empty `{}`), so the write would have no
+  effect. Pass `unset.helm.valuesObject: true` in the same call to switch.
 - **`dryRun` is a local preview.** It shows the merged result without writing, but it cannot
   detect server-side failures such as a parameter the chart rejects.
 
@@ -93,19 +100,21 @@ Three behaviours worth knowing:
 later files win — so an appended file takes precedence over the ones already there. To place it
 earlier, unset the existing entries and set the full desired order in the same call.
 
-Kustomize images are matched on the image name, which is everything before the first of `=`,
-`:`, `@` that occurs anywhere in the entry, tried in that priority order — so an `=` anywhere
-beats a `:` that appears earlier. This mirrors `argocd app set --kustomize-image`, so the same
-input produces the same `images` list either way. `nginx:1.3` therefore replaces an existing
-`nginx:1.2` rather than stacking a second override. Two consequences of the rule look like bugs
-and are not:
+Kustomize images are matched the way `argocd app set --kustomize-image` matches them, so the
+same input produces the same `images` list either way. The delimiter is taken from the image you
+send: the first of `=`, `:`, `@` that occurs anywhere in it, tried in that priority order — so
+an `=` anywhere beats a `:` that appears earlier. Your image and each existing entry are both
+cut at that delimiter, and an entry whose prefix matches is replaced. `nginx:1.3` therefore
+replaces an existing `nginx:1.2` rather than stacking a second override, while
+`nginx=mirror/nginx:2` is cut at `=` and is **added alongside** an existing `nginx:1` (cut at
+`=`, that entry is the whole string). Two consequences of the rule look like bugs and are not:
 
-- A digest keys on more than the repository. `nginx@sha256:abc` is matched on `nginx@sha256`, so
-  overriding a tagged `nginx:1.2` with a digest **appends a second entry** instead of replacing
-  the tagged one.
-- With no `=` in the entry, the registry port is swallowed. `localhost:5000/nginx:1.2` is matched
-  on `localhost`, so it **displaces an unrelated `localhost:5000/redis:1.0`** — both key on
-  `localhost`.
+- A digest keys on more than the repository. `nginx@sha256:abc` is cut at `:` to
+  `nginx@sha256`, so overriding a tagged `nginx:1.2` with a digest **appends a second entry**
+  instead of replacing the tagged one.
+- With no `=` in your image, the registry port is swallowed. `localhost:5000/nginx:1.2` is cut
+  at `:` to `localhost`, so it **displaces an unrelated `localhost:5000/redis:1.0`** — both
+  cut to `localhost`.
 
 Both match what `argocd app set --kustomize-image` already does, and are kept for parity with it.
 Check the returned `changes` list: each entry names the key the image was matched on and the
