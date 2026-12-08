@@ -85,6 +85,23 @@ test('sync window reads fail on an error status instead of reporting no windows'
 test('sync window reads reject a null body on 200 instead of throwing a TypeError', async () => {
   const { client } = await startArgoCD(200, null);
 
-  await assert.rejects(client.getAppProjectSyncWindows('default'), /unexpected empty response/);
-  await assert.rejects(client.getApplicationSyncWindows('guestbook'), /unexpected empty response/);
+  await assert.rejects(client.getAppProjectSyncWindows('default'), /unexpected response body/);
+  await assert.rejects(client.getApplicationSyncWindows('guestbook'), /unexpected response body/);
+});
+
+test('sync window reads reject an array body on 200 instead of reporting no windows', async () => {
+  const { client } = await startArgoCD(200, []);
+
+  await assert.rejects(client.getAppProjectSyncWindows('default'), /unexpected response body/);
+  await assert.rejects(client.getApplicationSyncWindows('guestbook'), /unexpected response body/);
+});
+
+test('getApplicationSyncWindows requires a boolean canSync', async () => {
+  for (const body of [{}, { canSync: 'true' }]) {
+    const { client } = await startArgoCD(200, body);
+
+    await assert.rejects(client.getApplicationSyncWindows('guestbook'), /no boolean canSync/);
+    await new Promise((resolve) => server!.close(resolve));
+  }
+  server = undefined;
 });

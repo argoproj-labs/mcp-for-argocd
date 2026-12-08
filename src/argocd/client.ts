@@ -20,9 +20,9 @@ const assertOk = (status: number, body: unknown, what: string) => {
     const message = (body as { message?: string } | null)?.message;
     throw new Error(`Failed to ${what}: HTTP ${status}${message ? ` - ${message}` : ''}`);
   }
-  // `{}` is a valid "no windows" answer, but a null body is malformed, not empty.
-  if (body === null || typeof body !== 'object') {
-    throw new Error(`Failed to ${what}: unexpected empty response body`);
+  // `{}` can be a valid "no windows" answer, but null or an array is malformed.
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error(`Failed to ${what}: unexpected response body`);
   }
 };
 
@@ -107,9 +107,8 @@ export class ArgoCDClient {
     return body;
   }
 
-  // The sync windows endpoints omit empty fields from their JSON, so a project or
-  // application without windows comes back as `{}`. Normalize that to explicit empty
-  // lists. A non-2xx response is an error, never "no windows": http.ts does not throw
+  // The sync windows endpoints omit empty fields from their JSON, so the window lists
+  // can be absent. Normalize them to explicit empty lists. A non-2xx response is an error, never "no windows": http.ts does not throw
   // on error statuses, so check here before normalizing.
   public async getApplicationSyncWindows(
     applicationName: string,
@@ -123,7 +122,12 @@ export class ArgoCDClient {
       `/api/v1/applications/${encodeURIComponent(applicationName)}/syncwindows`,
       Object.keys(queryParams).length > 0 ? queryParams : undefined
     );
-    assertOk(status, body, `get sync windows for application "${applicationName}"`);
+    const what = `get sync windows for application "${applicationName}"`;
+    assertOk(status, body, what);
+    // ArgoCD always sends canSync, including false. Without it the answer is unusable.
+    if (typeof body.canSync !== 'boolean') {
+      throw new Error(`Failed to ${what}: response has no boolean canSync`);
+    }
     return {
       ...body,
       activeWindows: body.activeWindows ?? [],
