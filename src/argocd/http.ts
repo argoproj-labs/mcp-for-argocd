@@ -4,15 +4,19 @@ export interface HttpResponse<T> {
   body: T;
 }
 
+const DEFAULT_TIMEOUT_MS = 30_000;
+
 type SearchParams = Record<string, string | number | boolean | undefined | null> | null;
 
 export class HttpClient {
   public readonly baseUrl: string;
   public readonly apiToken: string;
   public readonly headers: Record<string, string>;
+  public readonly timeoutMs: number;
 
-  constructor(baseUrl: string, apiToken: string) {
+  constructor(baseUrl: string, apiToken: string, timeoutMs: number = DEFAULT_TIMEOUT_MS) {
     this.baseUrl = baseUrl;
+    this.timeoutMs = timeoutMs;
     this.apiToken = apiToken;
     this.headers = {
       Authorization: `Bearer ${this.apiToken}`,
@@ -33,7 +37,8 @@ export class HttpClient {
     }
     const response = await fetch(urlObject, {
       ...init,
-      headers: { ...init?.headers, ...this.headers }
+      headers: { ...init?.headers, ...this.headers },
+      signal: AbortSignal.timeout(this.timeoutMs)
     });
     const body = await response.json();
     return {
@@ -57,7 +62,8 @@ export class HttpClient {
     }
     const response = await fetch(urlObject, {
       ...init,
-      headers: { ...init?.headers, ...this.headers }
+      headers: { ...init?.headers, ...this.headers },
+      signal: AbortSignal.timeout(this.timeoutMs)
     });
     const reader = response.body?.getReader();
     if (!reader) {
