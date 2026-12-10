@@ -23,7 +23,11 @@ jobs:
       - name: Lint
         run:
           pnpm run lint
+      - name: Type check
+        run: pnpm run typecheck
       - name: Test
         run: pnpm test
+      - name: Build
+        run: pnpm run build
       - name: Create npm package
         run: pnpm pack
