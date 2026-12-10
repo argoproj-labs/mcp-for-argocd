@@ -39,9 +39,10 @@
   "scripts": {
     "dev": "tsx watch src/index.ts http",
     "dev-sse": "tsx watch src/index.ts sse",
-    "lint": "eslint src/**/*.ts --no-warn-ignored",
-    "lint:fix": "eslint src/**/*.ts --fix",
+    "lint": "eslint \"src/**/*.ts\" --no-warn-ignored",
+    "lint:fix": "eslint \"src/**/*.ts\" --fix",
     "build": "tsup",
+    "typecheck": "tsc --noEmit",
     "build:watch": "tsup --watch",
     "test": "node --import tsx --test \"src/**/*.test.ts\"",
     "generate-types": "dtsgen -c dtsgen.json -o src/types/argocd.d.ts swagger.json"
