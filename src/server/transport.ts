@@ -4,6 +4,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { logger } from '../logging/logging.js';
 import { createServer } from './server.js';
 import { randomUUID } from 'node:crypto';
+import type { Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
@@ -13,6 +14,7 @@ import {
   resolveListenerSecurity,
   type ListenerSecurityOptions
 } from './security.js';
+import { closeListener, type Closable } from './shutdown.js';
 
 // Load the base-URL -> token registry once at startup from the JSON file at
 // ARGOCD_TOKEN_REGISTRY_PATH. Shared across all connections; read-only after
@@ -28,7 +30,15 @@ export const connectStdioTransport = () => {
 
   logger.info('Connecting to stdio transport');
   server.connect(new StdioServerTransport());
+  return {
+    // Closing the server closes its transport, which stops reading stdin.
+    shutdown: () => server.close()
+  };
 };
+
+// A started network transport. shutdown() stops accepting connections, closes
+// every open MCP session and resolves once the listener has fully stopped.
+export type RunningTransport = HttpServer & { shutdown: () => Promise<void> };
 
 export type TransportOptions = ListenerSecurityOptions;
 
@@ -44,7 +54,15 @@ const registerHealthz = (app: express.Express) => {
 // loopback-only or exposed. Both handlers hang off events rather than
 // app.listen()'s callback, which Express invokes even when the bind fails, with
 // server.address() still null.
-const listen = (app: express.Express, bindAddress: string, port: number, label: string) => {
+//
+// openSessions is read at shutdown time, so it sees the sessions open by then.
+const listen = (
+  app: express.Express,
+  bindAddress: string,
+  port: number,
+  label: string,
+  openSessions: () => Closable[]
+): RunningTransport => {
   const server = app.listen(port, bindAddress);
   server.on('listening', () => {
     const { address, port: boundPort } = server.address() as AddressInfo;
@@ -54,7 +72,12 @@ const listen = (app: express.Express, bindAddress: string, port: number, label: 
     logger.error(`${label} could not bind ${bindAddress}:${port}: ${err.code ?? err.message}`);
     process.exit(1);
   });
-  return server;
+  return Object.assign(server, {
+    shutdown: async () => {
+      logger.info(`${label} shutting down`);
+      await closeListener(server, openSessions());
+    }
+  });
 };
 
 // Resolve the session-level ArgoCD credentials from headers or env.
@@ -93,7 +116,7 @@ const resolveCredentials = (
   return { argocdBaseUrl, argocdApiToken };
 };
 
-export const connectSSETransport = (options: TransportOptions) => {
+export const connectSSETransport = (options: TransportOptions): RunningTransport => {
   const security = resolveListenerSecurity(options);
   const { port } = options;
   const app = express();
@@ -127,12 +150,12 @@ export const connectSSETransport = (options: TransportOptions) => {
     }
   });
 
-  return listen(app, security.bindAddress, port, 'SSE transport');
+  return listen(app, security.bindAddress, port, 'SSE transport', () => Object.values(transports));
 };
 
 export const connectHttpTransport = (
   options: TransportOptions & { stateless?: boolean; jsonResponse?: boolean }
-) => {
+): RunningTransport => {
   const security = resolveListenerSecurity(options);
   const { port, stateless = false, jsonResponse = false } = options;
   // In JSON mode the SDK keeps every finished response on a long-lived transport, and
@@ -214,6 +237,9 @@ export const connectHttpTransport = (
     app,
     security.bindAddress,
     port,
-    `Http Stream transport${stateless ? ' (stateless mode)' : ''}${jsonResponse ? ' (json response mode)' : ''}`
+    `Http Stream transport${stateless ? ' (stateless mode)' : ''}${jsonResponse ? ' (json response mode)' : ''}`,
+    // Stateless mode keeps no sessions: its in-flight requests are left to finish
+    // within the grace period.
+    () => Object.values(httpTransports)
   );
 };

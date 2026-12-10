@@ -8,6 +8,7 @@ import {
 } from '../server/transport.js';
 import { DEFAULT_BIND_ADDRESS } from '../server/security.js';
 import { logger } from '../logging/logging.js';
+import { handleShutdownSignals } from '../server/shutdown.js';
 
 // Options shared by the two network transports. The inbound token is env-only:
 // argv is readable by every user on the machine via `ps`.
@@ -81,9 +82,12 @@ const transportOptions = (argv: ListenerArgv): TransportOptions => ({
 
 // resolveListenerSecurity throws on a configuration it cannot honour. Report it as
 // a startup error rather than an unhandled exception stack.
-const start = (run: () => void) => {
+//
+// Once started, SIGTERM/SIGINT close every session and exit (see shutdown.ts).
+const start = (run: () => { shutdown: () => Promise<void> }) => {
   try {
-    run();
+    const transport = run();
+    handleShutdownSignals(() => transport.shutdown());
   } catch (err) {
     logger.error(err instanceof Error ? err.message : String(err));
     process.exit(1);
@@ -97,7 +101,7 @@ export const cmd = () => {
     'stdio',
     'Start ArgoCD MCP server using stdio.',
     () => {},
-    () => connectStdioTransport()
+    () => start(() => connectStdioTransport())
   );
 
   exe.command('sse', 'Start ArgoCD MCP server using SSE.', listenerOptions, (argv) =>
