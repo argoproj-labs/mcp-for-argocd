@@ -15,21 +15,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 'lts/*'
+          registry-url: 'https://registry.npmjs.org'
       - uses: pnpm/action-setup@v4
       - name: Install dependencies
         run: pnpm install
       - name: Lint
         run: pnpm run lint
-      - name: Release
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_PROVENANCE: true
+      - name: Build and version package
         run: |
-          echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > .npmrc
           VERSION=${GITHUB_REF#refs/tags/v}
           pnpm run build
-          pnpm version $VERSION --no-git-tag-version
-          pnpm publish --access public --no-git-checks
+          pnpm version "$VERSION" --no-git-tag-version
+      - name: Publish to npm with OIDC
+        run: npm publish --access public
