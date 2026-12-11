@@ -132,6 +132,28 @@ export class Server extends McpServer {
       async ({ projectName }, client) => await client.getAppProject(projectName)
     );
     this.addJsonOutputTool(
+      'get_application_sync_windows',
+      'get_application_sync_windows returns the sync windows that apply to an application: the windows assigned to it, the ones currently active, and canSync, which says whether the windows allow a manual sync right now. canSync true does not mean auto-sync will run: when every active deny window has manualSync enabled, manual syncs are allowed but auto-sync is skipped. Use it to find out why a sync is blocked. Optionally specify the application namespace and the project the application belongs to.',
+      {
+        applicationName: z.string(),
+        applicationNamespace: ApplicationNamespaceSchema.optional(),
+        project: z.string().optional().describe('The ArgoCD AppProject of the application.')
+      },
+      async ({ applicationName, applicationNamespace, project }, client) =>
+        await client.getApplicationSyncWindows(applicationName, {
+          appNamespace: applicationNamespace,
+          project
+        })
+    );
+    this.addJsonOutputTool(
+      'get_appproject_sync_windows',
+      'get_appproject_sync_windows lists active windows defined directly on the AppProject. Use get_appproject to see all windows configured in spec.syncWindows. Use get_application_sync_windows for windows that apply to a specific application, including inherited windows.',
+      {
+        projectName: z.string().describe('The name of the ArgoCD AppProject.')
+      },
+      async ({ projectName }, client) => await client.getAppProjectSyncWindows(projectName)
+    );
+    this.addJsonOutputTool(
       'get_application_resource_tree',
       'get_application_resource_tree returns resource tree for application by application name. Optionally specify the application namespace to get resource tree from applications in non-default namespaces.',
       {
