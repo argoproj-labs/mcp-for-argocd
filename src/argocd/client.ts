@@ -26,6 +26,17 @@ const assertOk = (status: number, body: unknown, what: string) => {
   }
 };
 
+// A window list may be absent (ArgoCD omits empty fields), but when present it must be
+// a list: anything else cannot be used as one by the caller.
+const assertListFields = (body: object, fields: string[], what: string) => {
+  for (const field of fields) {
+    const value = (body as Record<string, unknown>)[field];
+    if (value !== undefined && value !== null && !Array.isArray(value)) {
+      throw new Error(`Failed to ${what}: ${field} is not a list`);
+    }
+  }
+};
+
 export class ArgoCDClient {
   private baseUrl: string;
   private apiToken: string;
@@ -108,8 +119,9 @@ export class ArgoCDClient {
   }
 
   // The sync windows endpoints omit empty fields from their JSON, so the window lists
-  // can be absent. Normalize them to explicit empty lists. A non-2xx response is an error, never "no windows": http.ts does not throw
-  // on error statuses, so check here before normalizing.
+  // can be absent. Normalize them to explicit empty lists. A non-2xx response is an
+  // error, never "no windows": http.ts does not throw on error statuses, so check here
+  // before normalizing.
   public async getApplicationSyncWindows(
     applicationName: string,
     options?: { appNamespace?: string; project?: string }
@@ -128,6 +140,7 @@ export class ArgoCDClient {
     if (typeof body.canSync !== 'boolean') {
       throw new Error(`Failed to ${what}: response has no boolean canSync`);
     }
+    assertListFields(body, ['activeWindows', 'assignedWindows'], what);
     return {
       ...body,
       activeWindows: body.activeWindows ?? [],
@@ -139,7 +152,9 @@ export class ArgoCDClient {
     const { status, body } = await this.client.get<ProjectSyncWindowsResponse>(
       `/api/v1/projects/${encodeURIComponent(projectName)}/syncwindows`
     );
-    assertOk(status, body, `get sync windows for project "${projectName}"`);
+    const what = `get sync windows for project "${projectName}"`;
+    assertOk(status, body, what);
+    assertListFields(body, ['windows'], what);
     return { ...body, windows: body.windows ?? [] };
   }
 

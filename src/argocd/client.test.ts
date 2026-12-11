@@ -105,3 +105,26 @@ test('getApplicationSyncWindows requires a boolean canSync', async () => {
   }
   server = undefined;
 });
+
+test('sync window reads reject list fields that are not arrays', async () => {
+  const cases: Array<[unknown, (c: ArgoCDClient) => Promise<unknown>, RegExp]> = [
+    [
+      { canSync: false, activeWindows: 'invalid' },
+      (c) => c.getApplicationSyncWindows('guestbook'),
+      /activeWindows is not a list/
+    ],
+    [
+      { canSync: true, assignedWindows: {} },
+      (c) => c.getApplicationSyncWindows('guestbook'),
+      /assignedWindows is not a list/
+    ],
+    [{ windows: {} }, (c) => c.getAppProjectSyncWindows('default'), /windows is not a list/]
+  ];
+  for (const [body, call, expected] of cases) {
+    const { client } = await startArgoCD(200, body);
+
+    await assert.rejects(call(client), expected);
+    await new Promise((resolve) => server!.close(resolve));
+    server = undefined;
+  }
+});

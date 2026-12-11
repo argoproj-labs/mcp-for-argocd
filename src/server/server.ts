@@ -133,7 +133,7 @@ export class Server extends McpServer {
     );
     this.addJsonOutputTool(
       'get_application_sync_windows',
-      'get_application_sync_windows returns the sync windows that apply to an application: the windows assigned to it, the ones currently active, and canSync, which says whether the windows allow a manual sync right now. canSync true does not mean auto-sync will run: during an active deny window with manualSync enabled, manual syncs are allowed but auto-sync is skipped. Use it to find out why a sync is blocked. Optionally specify the application namespace and the project the application belongs to.',
+      'get_application_sync_windows returns the sync windows that apply to an application: the windows assigned to it, the ones currently active, and canSync, which says whether the windows allow a manual sync right now. canSync true does not mean auto-sync will run: when every active deny window has manualSync enabled, manual syncs are allowed but auto-sync is skipped. Use it to find out why a sync is blocked. Optionally specify the application namespace and the project the application belongs to.',
       {
         applicationName: z.string(),
         applicationNamespace: ApplicationNamespaceSchema.optional(),
