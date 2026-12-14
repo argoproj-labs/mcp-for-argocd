@@ -6,6 +6,9 @@ on:
       - main
   release:
     types: [published]
+  pull_request:
+    branches:
+      - main
 
 env:
   GHCR_REGISTRY: ghcr.io
@@ -39,6 +42,7 @@ jobs:
             }
 
       - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@9913a7f286035e7f7d4e6649a9e524bd93b5c315
         with:
           registry: ${{ env.GHCR_REGISTRY }}
@@ -46,6 +50,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Quay.io
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@9913a7f286035e7f7d4e6649a9e524bd93b5c315
         with:
           registry: ${{ env.QUAY_REGISTRY }}
@@ -62,6 +67,7 @@ jobs:
           tags: |
             type=raw,value=latest,enable=${{ github.event_name == 'push' }}
             type=ref,event=tag
+            type=ref,event=pr
             type=semver,pattern={{version}},enable=${{ github.event_name == 'release' }}
 
       - name: Set up QEMU
@@ -72,7 +78,7 @@ jobs:
         uses: docker/build-push-action@b365ddf7460bdab521215460372cb6137e294797
         with:
           context: .
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
