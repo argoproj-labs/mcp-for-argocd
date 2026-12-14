@@ -1,0 +1,70 @@
+# Dependency updates wait 7 days after upstream publishes them (cooldown), so a compromised or
+# broken release is usually caught and pulled before it reaches this repository. Security updates
+# are not delayed by the cooldown.
+#
+# Minor and patch updates are grouped into one pull request per ecosystem and dependency type.
+# Major updates get their own pull requests, except for packages that must move together
+# (ESLint) and GitHub Actions, which are grouped at every update type.
+#
+# Commit prefixes follow the conventional PR titles this repository lints for:
+#   fix(deps)       runtime dependencies and the Docker base image (user-visible)
+#   chore(deps-dev) development dependencies
+#   ci(deps)        GitHub Actions
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: fix
+      prefix-development: chore
+      include: scope
+    ignore:
+      # @types/node tracks the Node.js major in the Dockerfile base image; bump both together.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+    groups:
+      # eslint, @eslint/js, typescript-eslint and the plugins release in lockstep, and a major
+      # bump of one usually fails without the others.
+      eslint:
+        patterns:
+          - "eslint"
+          - "eslint-*"
+          - "@eslint/*"
+          - "typescript-eslint"
+      production:
+        dependency-type: production
+        update-types: [minor, patch]
+      development:
+        dependency-type: development
+        update-types: [minor, patch]
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+      include: scope
+    # One pull request per week for all actions, majors included.
+    open-pull-requests-limit: 1
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: fix
+      include: scope
