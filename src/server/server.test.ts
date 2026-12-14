@@ -175,3 +175,17 @@ test('with no default token, an overridden URL still resolves only from the regi
   assert.equal(result.isError, true);
   assert.match(textOf(result), /Missing required ArgoCD API token/);
 });
+
+test('Argo CD HTTP errors survive the tool boundary without exposing the response', async (t) => {
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  let status = 401;
+  t.mock.method(globalThis, 'fetch', async () => new Response('private details', { status }));
+  for (status of [401, 403, 404, 503]) {
+    const result = await callTool(server, 'get_application', { applicationName: 'test' });
+    assert.deepEqual(result, {
+      isError: true,
+      _meta: { argocdHttpStatus: status },
+      content: [{ type: 'text', text: `Argo CD returned HTTP ${status}` }]
+    });
+  }
+});

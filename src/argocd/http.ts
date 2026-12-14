@@ -6,6 +6,12 @@ export interface HttpResponse<T> {
 
 type SearchParams = Record<string, string | number | boolean | undefined | null> | null;
 
+export class ArgoCDHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Argo CD returned HTTP ${status}`);
+  }
+}
+
 export class HttpClient {
   public readonly baseUrl: string;
   public readonly apiToken: string;
@@ -20,11 +26,11 @@ export class HttpClient {
     };
   }
 
-  private async request<R>(
+  private async fetchResponse(
     url: string,
     params?: SearchParams,
     init?: RequestInit
-  ): Promise<HttpResponse<R>> {
+  ): Promise<Response> {
     const urlObject = this.absUrl(url);
     if (params) {
       Object.entries(params).forEach(([key, value]) => {
@@ -35,6 +41,19 @@ export class HttpClient {
       ...init,
       headers: { ...init?.headers, ...this.headers }
     });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new ArgoCDHttpError(response.status);
+    }
+    return response;
+  }
+
+  private async request<R>(
+    url: string,
+    params?: SearchParams,
+    init?: RequestInit
+  ): Promise<HttpResponse<R>> {
+    const response = await this.fetchResponse(url, params, init);
     const body = await response.json();
     return {
       status: response.status,
@@ -49,16 +68,7 @@ export class HttpClient {
     cb?: (chunk: R) => void,
     init?: RequestInit
   ) {
-    const urlObject = this.absUrl(url);
-    if (params) {
-      Object.entries(params).forEach(([key, value]) => {
-        urlObject.searchParams.set(key, value?.toString() || '');
-      });
-    }
-    const response = await fetch(urlObject, {
-      ...init,
-      headers: { ...init?.headers, ...this.headers }
-    });
+    const response = await this.fetchResponse(url, params, init);
     const reader = response.body?.getReader();
     if (!reader) {
       throw new Error('response body is not readable');
