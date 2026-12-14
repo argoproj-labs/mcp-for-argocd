@@ -175,3 +175,70 @@ test('with no default token, an overridden URL still resolves only from the regi
   assert.equal(result.isError, true);
   assert.match(textOf(result), /Missing required ArgoCD API token/);
 });
+
+test('render_diff reports normalized changes in read-only mode and omits Secret contents', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    assert.equal(url.pathname, '/api/v1/applications/shop/managed-resources');
+    assert.equal(url.searchParams.get('appNamespace'), 'teams');
+    assert.equal(url.searchParams.get('namespace'), 'prod');
+    return Response.json({
+      items: [
+        {
+          kind: 'Deployment',
+          name: 'api',
+          modified: true,
+          normalizedLiveState: '{"spec":{"replicas":1}}',
+          predictedLiveState: '{"spec":{"replicas":2}}'
+        },
+        {
+          kind: 'Secret',
+          name: 'auth',
+          modified: true,
+          normalizedLiveState: '{"data":{"token":"old"}}',
+          predictedLiveState: '{"data":{"token":"new"}}'
+        },
+        { kind: 'Service', name: 'old', targetState: 'null' },
+        { kind: 'Service', name: 'new', liveState: 'null' },
+        { kind: 'Job', name: 'same', modified: false }
+      ]
+    });
+  });
+  const old = process.env.MCP_READ_ONLY;
+  process.env.MCP_READ_ONLY = 'true';
+  t.after(() => {
+    if (old === undefined) delete process.env.MCP_READ_ONLY;
+    else process.env.MCP_READ_ONLY = old;
+  });
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  const result = await callTool(server, 'render_diff', {
+    applicationName: 'shop',
+    applicationNamespace: 'teams',
+    namespace: 'prod'
+  });
+  assert.equal(result.isError, false);
+  assert.deepEqual(JSON.parse(textOf(result)), {
+    totalChanged: 4,
+    truncated: false,
+    resources: [
+      {
+        kind: 'Deployment',
+        name: 'api',
+        status: 'modified',
+        changes: [{ path: '/spec/replicas', op: 'replace', before: 1, after: 2 }]
+      },
+      { kind: 'Secret', name: 'auth', status: 'modified', redacted: true },
+      { kind: 'Service', name: 'old', status: 'live-only' },
+      { kind: 'Service', name: 'new', status: 'missing-live' }
+    ]
+  });
+});
+
+test('render_diff does not treat an Argo CD API error as a clean application', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ message: 'private' }, { status: 403 })
+  );
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  const result = await callTool(server, 'render_diff', { applicationName: 'shop' });
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /403/);
+});

@@ -1,6 +1,7 @@
 import { McpServer, ToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import packageJSON from '../../package.json' with { type: 'json' };
+import { renderDiff } from '../argocd/diff.js';
 import { ArgoCDClient } from '../argocd/client.js';
 import { z, ZodRawShape } from 'zod';
 import { V1alpha1Application, V1alpha1ResourceResult } from '../types/argocd-types.js';
@@ -142,6 +143,28 @@ export class Server extends McpServer {
       },
       async ({ applicationName, applicationNamespace }, client) =>
         await client.getApplicationResourceTree(applicationName, applicationNamespace)
+    );
+    this.addJsonOutputTool(
+      'render_diff',
+      'Show drift from normalized live to predicted state for managed resources. Filter by resource kind, name, namespace or group for large applications. Live-only resources are not necessarily pruned.',
+      {
+        applicationName: z.string(),
+        applicationNamespace: ApplicationNamespaceSchema.optional(),
+        kind: z.string().optional(),
+        name: z.string().optional(),
+        namespace: z.string().optional(),
+        group: z.string().optional()
+      },
+      async ({ applicationName, applicationNamespace, kind, name, namespace, group }, client) => {
+        const response = await client.getApplicationManagedResources(applicationName, {
+          appNamespace: applicationNamespace,
+          kind,
+          name,
+          namespace,
+          group
+        });
+        return renderDiff(response.items ?? []);
+      }
     );
     this.addJsonOutputTool(
       'get_application_managed_resources',

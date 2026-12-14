@@ -46,6 +46,7 @@ The server provides the following ArgoCD management tools:
 ### Application Management
 - `list_applications`: List and filter all applications
 - `get_application`: Get detailed information about a specific application
+- `render_diff`: Show changed fields between normalized live and predicted resource states, including scalar before/after values. Kubernetes Secrets include only identity and status. Reports up to 50 changed resources and 100 changes per resource. Strings longer than 256 characters are shortened. Use `kind`, `name`, `namespace`, or `group` to narrow the result.
 - `get_application_events`: Get events for a specific application
 - `create_application`: Create a new application
 - `update_application`: Update an existing application

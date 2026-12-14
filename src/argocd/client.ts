@@ -196,10 +196,11 @@ export class ArgoCDClient {
       project?: string;
     }
   ) {
-    const { body } = await this.client.get<{ items: V1alpha1ResourceDiff[] }>(
+    const { body, status } = await this.client.get<{ items: V1alpha1ResourceDiff[] }>(
       `/api/v1/applications/${applicationName}/managed-resources`,
       filters
     );
+    if (status < 200 || status >= 300) throw new Error(`Argo CD returned HTTP ${status}`);
     return body;
   }
 
