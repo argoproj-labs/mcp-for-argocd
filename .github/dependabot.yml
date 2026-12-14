@@ -68,3 +68,9 @@ updates:
     commit-message:
       prefix: fix
       include: scope
+    ignore:
+      # Node.js 25 is the last non-LTS major (every line from 27 on becomes LTS) and reached end of
+      # life on 2026-06-01. The cooldown reads a tag's last push, so it skips maintained tags pushed
+      # in the last week and lets the frozen 25-slim through.
+      - dependency-name: node
+        versions: [">= 25, < 26"]
