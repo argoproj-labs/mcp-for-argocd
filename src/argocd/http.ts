@@ -7,8 +7,11 @@ export interface HttpResponse<T> {
 type SearchParams = Record<string, string | number | boolean | undefined | null> | null;
 
 export class ArgoCDHttpError extends Error {
-  constructor(readonly status: number) {
-    super(`Argo CD returned HTTP ${status}`);
+  constructor(
+    readonly status: number,
+    body?: string
+  ) {
+    super(body ?? `Argo CD returned HTTP ${status}`);
   }
 }
 
@@ -42,8 +45,15 @@ export class HttpClient {
       headers: { ...init?.headers, ...this.headers }
     });
     if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new ArgoCDHttpError(response.status);
+      let body: string;
+      try {
+        body = await response.text();
+        // Validate JSON but preserve the original text, including large integers.
+        JSON.parse(body);
+      } catch {
+        throw new ArgoCDHttpError(response.status);
+      }
+      throw new ArgoCDHttpError(response.status, body);
     }
     return response;
   }

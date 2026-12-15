@@ -176,7 +176,7 @@ test('with no default token, an overridden URL still resolves only from the regi
   assert.match(textOf(result), /Missing required ArgoCD API token/);
 });
 
-test('Argo CD HTTP errors survive the tool boundary without exposing the response', async (t) => {
+test('non-JSON errors fall back to the HTTP status', async (t) => {
   const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
   let status = 401;
   t.mock.method(globalThis, 'fetch', async () => new Response('private details', { status }));
@@ -186,6 +186,30 @@ test('Argo CD HTTP errors survive the tool boundary without exposing the respons
       isError: true,
       _meta: { argocdHttpStatus: status },
       content: [{ type: 'text', text: `Argo CD returned HTTP ${status}` }]
+    });
+  }
+});
+
+test('regular and streaming tools return the complete Argo CD JSON error', async (t) => {
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  const body = JSON.stringify({
+    error: 'permission denied',
+    code: 7,
+    message: 'permission denied',
+    details: [{ reason: 'x'.repeat(70000), resource: 'test' }]
+  });
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, { status: 403 }));
+  for (const tool of ['get_application', 'get_application_workload_logs']) {
+    const result = await callTool(server, tool, {
+      applicationName: 'test',
+      applicationNamespace: 'argocd',
+      resourceRef: { kind: 'Pod', name: 'api', namespace: 'prod', group: '', version: 'v1' },
+      container: 'api'
+    });
+    assert.deepEqual(result, {
+      isError: true,
+      _meta: { argocdHttpStatus: 403 },
+      content: [{ type: 'text', text: body }]
     });
   }
 });
