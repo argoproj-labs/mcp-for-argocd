@@ -1,7 +1,7 @@
 import { McpServer, ToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import packageJSON from '../../package.json' with { type: 'json' };
-import { renderDiff } from '../argocd/diff.js';
+import { getApplicationDiff } from '../argocd/diff.js';
 import { ArgoCDClient } from '../argocd/client.js';
 import { z, ZodRawShape } from 'zod';
 import { V1alpha1Application, V1alpha1ResourceResult } from '../types/argocd-types.js';
@@ -145,8 +145,8 @@ export class Server extends McpServer {
         await client.getApplicationResourceTree(applicationName, applicationNamespace)
     );
     this.addJsonOutputTool(
-      'render_diff',
-      'Show drift from normalized live to predicted state for managed resources. Filter by resource kind, name, namespace or group for large applications. Live-only resources are not necessarily pruned.',
+      'get_application_diff',
+      'Return Argo CD’s cached drift for the current application target. Compare normalizedLiveState and predictedLiveState for changed resources. Filter by kind, name, namespace or group if truncated. Live-only resources may be retained during sync.',
       {
         applicationName: z.string(),
         applicationNamespace: ApplicationNamespaceSchema.optional(),
@@ -163,7 +163,7 @@ export class Server extends McpServer {
           namespace,
           group
         });
-        return renderDiff(response.items ?? []);
+        return getApplicationDiff(response.items ?? []);
       }
     );
     this.addJsonOutputTool(

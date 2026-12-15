@@ -1,35 +1,47 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { renderDiff } from './diff.js';
+import { getApplicationDiff } from './diff.js';
 
-test('diff paths distinguish null, missing keys and positional array changes', () => {
-  const result = renderDiff([
-    {
-      modified: true,
-      normalizedLiveState: '{"a/b":[null,1],"gone":false,"same":{"x":1,"y":2}}',
-      predictedLiveState: '{"a/b":[true,1,null],"same":{"y":2,"x":1},"~key":0}'
-    }
-  ]);
-  assert.deepEqual(JSON.parse(JSON.stringify(result.resources[0])).changes, [
-    { path: '/a~1b/0', op: 'replace', before: null, after: true },
-    { path: '/a~1b/2', op: 'add', after: null },
-    { path: '/gone', op: 'remove', before: false },
-    { path: '/~0key', op: 'add', after: 0 }
-  ]);
+const item = {
+  kind: 'Deployment',
+  name: 'api',
+  modified: true,
+  normalizedLiveState: '{"containers":[{"name":"api"}]}',
+  predictedLiveState: '{"containers":[{"name":"proxy"},{"name":"api"}]}'
+};
+
+test('preserves controller states and honors its modified flag', () => {
+  const result = getApplicationDiff([item, { ...item, modified: false }]);
+  assert.equal(result.totalChanged, 1);
+  assert.deepEqual(result.resources[0].normalizedLiveState, { containers: [{ name: 'api' }] });
+  assert.deepEqual(result.resources[0].predictedLiveState, {
+    containers: [{ name: 'proxy' }, { name: 'api' }]
+  });
 });
 
-test('reports truncation and unavailable comparisons explicitly', () => {
-  const item = {
-    modified: true,
-    normalizedLiveState: '[]',
-    predictedLiveState: JSON.stringify(Array(101).fill(1))
-  };
-  const result = renderDiff(Array(51).fill(item));
-  assert.equal(result.totalChanged, 51);
+test('keeps changed resources visible when the controller comparison is unavailable', () => {
+  for (const predictedLiveState of [undefined, 'null', '{']) {
+    const result = getApplicationDiff([{ ...item, predictedLiveState }]);
+    assert.equal(result.resources[0].comparisonUnavailable, true);
+    assert.equal(result.totalChanged, 1);
+  }
+});
+
+test('limits the number of resources and reports the full count', () => {
+  for (const count of [49, 50, 51]) {
+    const result = getApplicationDiff(Array(count).fill(item));
+    assert.equal(result.totalChanged, count);
+    assert.equal(result.truncated, count > 50);
+    assert.equal(result.resources.length, Math.min(count, 50));
+  }
+});
+
+test('omits oversized state pairs and keeps the response within the UTF-8 byte budget', () => {
+  const large = { ...item, predictedLiveState: JSON.stringify({ data: '界'.repeat(22000) }) };
+  const result = getApplicationDiff([large, item]);
   assert.equal(result.truncated, true);
-  assert.equal(result.resources.length, 50);
-  assert.ok('changes' in result.resources[0] && 'truncated' in result.resources[0]);
-  assert.equal(result.resources[0].changes?.length, 100);
-  assert.equal(result.resources[0].truncated, true);
-  assert.equal(renderDiff([{ modified: true }]).resources[0].status, 'comparison-unavailable');
+  assert.equal(result.totalChanged, 2);
+  assert.ok('statesOmitted' in result.resources[0]);
+  assert.ok(result.resources[1].predictedLiveState);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 65536);
 });

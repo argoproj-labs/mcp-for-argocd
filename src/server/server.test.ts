@@ -176,7 +176,7 @@ test('with no default token, an overridden URL still resolves only from the regi
   assert.match(textOf(result), /Missing required ArgoCD API token/);
 });
 
-test('render_diff reports normalized changes in read-only mode and omits Secret contents', async (t) => {
+test('get_application_diff returns controller states in read-only mode and omits Secret contents', async (t) => {
   t.mock.method(globalThis, 'fetch', async (url: URL) => {
     assert.equal(url.pathname, '/api/v1/applications/shop/managed-resources');
     assert.equal(url.searchParams.get('appNamespace'), 'teams');
@@ -197,8 +197,18 @@ test('render_diff reports normalized changes in read-only mode and omits Secret 
           normalizedLiveState: '{"data":{"token":"old"}}',
           predictedLiveState: '{"data":{"token":"new"}}'
         },
-        { kind: 'Service', name: 'old', targetState: 'null' },
-        { kind: 'Service', name: 'new', liveState: 'null' },
+        {
+          kind: 'Service',
+          name: 'old',
+          targetState: 'null',
+          normalizedLiveState: '{"kind":"Service"}'
+        },
+        {
+          kind: 'Service',
+          name: 'new',
+          liveState: 'null',
+          predictedLiveState: '{"kind":"Service"}'
+        },
         { kind: 'Job', name: 'same', modified: false }
       ]
     });
@@ -210,7 +220,7 @@ test('render_diff reports normalized changes in read-only mode and omits Secret 
     else process.env.MCP_READ_ONLY = old;
   });
   const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
-  const result = await callTool(server, 'render_diff', {
+  const result = await callTool(server, 'get_application_diff', {
     applicationName: 'shop',
     applicationNamespace: 'teams',
     namespace: 'prod'
@@ -224,21 +234,34 @@ test('render_diff reports normalized changes in read-only mode and omits Secret 
         kind: 'Deployment',
         name: 'api',
         status: 'modified',
-        changes: [{ path: '/spec/replicas', op: 'replace', before: 1, after: 2 }]
+        normalizedLiveState: { spec: { replicas: 1 } },
+        predictedLiveState: { spec: { replicas: 2 } }
       },
       { kind: 'Secret', name: 'auth', status: 'modified', redacted: true },
-      { kind: 'Service', name: 'old', status: 'live-only' },
-      { kind: 'Service', name: 'new', status: 'missing-live' }
+      {
+        kind: 'Service',
+        name: 'old',
+        status: 'live-only',
+        normalizedLiveState: { kind: 'Service' },
+        predictedLiveState: null
+      },
+      {
+        kind: 'Service',
+        name: 'new',
+        status: 'missing-live',
+        normalizedLiveState: null,
+        predictedLiveState: { kind: 'Service' }
+      }
     ]
   });
 });
 
-test('render_diff does not treat an Argo CD API error as a clean application', async (t) => {
+test('get_application_diff does not treat an Argo CD API error as a clean application', async (t) => {
   t.mock.method(globalThis, 'fetch', async () =>
     Response.json({ message: 'private' }, { status: 403 })
   );
   const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
-  const result = await callTool(server, 'render_diff', { applicationName: 'shop' });
+  const result = await callTool(server, 'get_application_diff', { applicationName: 'shop' });
   assert.equal(result.isError, true);
   assert.match(textOf(result), /403/);
 });

@@ -46,7 +46,7 @@ The server provides the following ArgoCD management tools:
 ### Application Management
 - `list_applications`: List and filter all applications
 - `get_application`: Get detailed information about a specific application
-- `render_diff`: Show changed fields between normalized live and predicted resource states, including scalar before/after values. Kubernetes Secrets include only identity and status. Reports up to 50 changed resources and 100 changes per resource. Strings longer than 256 characters are shortened. Use `kind`, `name`, `namespace`, or `group` to narrow the result.
+- `get_application_diff`: Return changed resources from Argo CD’s last comparison against the current application target. Uses the controller’s configured diff strategy, including server-side diff when enabled. Each entry includes the resource identity and status (modified, missing-live, or live-only), plus the normalized live and predicted live states when available. A live-only resource may be retained during sync. Secret manifests are omitted. Results are limited to 50 resources and 64 KiB of JSON. If `truncated` is true, narrow the query with `kind`, `name`, `namespace`, or `group`. A single oversized resource returns its identity and status with `statesOmitted` set.
 - `get_application_events`: Get events for a specific application
 - `create_application`: Create a new application
 - `update_application`: Update an existing application
