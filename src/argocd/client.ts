@@ -9,9 +9,33 @@ import {
   V1alpha1ResourceResult,
   V1alpha1ApplicationResourceResult,
   V1alpha1ClusterList,
-  V1alpha1AppProject
+  V1alpha1AppProject,
+  ApplicationSyncWindowsResponse,
+  ProjectSyncWindowsResponse
 } from '../types/argocd-types.js';
 import { HttpClient } from './http.js';
+
+const assertOk = (status: number, body: unknown, what: string) => {
+  if (status < 200 || status >= 300) {
+    const message = (body as { message?: string } | null)?.message;
+    throw new Error(`Failed to ${what}: HTTP ${status}${message ? ` - ${message}` : ''}`);
+  }
+  // `{}` can be a valid "no windows" answer, but null or an array is malformed.
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error(`Failed to ${what}: unexpected response body`);
+  }
+};
+
+// A window list may be absent (ArgoCD omits empty fields), but when present it must be
+// a list: anything else cannot be used as one by the caller.
+const assertListFields = (body: object, fields: string[], what: string) => {
+  for (const field of fields) {
+    const value = (body as Record<string, unknown>)[field];
+    if (value !== undefined && value !== null && !Array.isArray(value)) {
+      throw new Error(`Failed to ${what}: ${field} is not a list`);
+    }
+  }
+};
 
 export class ArgoCDClient {
   private baseUrl: string;
@@ -92,6 +116,46 @@ export class ArgoCDClient {
   public async getAppProject(projectName: string) {
     const { body } = await this.client.get<V1alpha1AppProject>(`/api/v1/projects/${projectName}`);
     return body;
+  }
+
+  // The sync windows endpoints omit empty fields from their JSON, so the window lists
+  // can be absent. Normalize them to explicit empty lists. A non-2xx response is an
+  // error, never "no windows": http.ts does not throw on error statuses, so check here
+  // before normalizing.
+  public async getApplicationSyncWindows(
+    applicationName: string,
+    options?: { appNamespace?: string; project?: string }
+  ) {
+    const queryParams: Record<string, string> = {};
+    if (options?.appNamespace) queryParams.appNamespace = options.appNamespace;
+    if (options?.project) queryParams.project = options.project;
+
+    const { status, body } = await this.client.get<ApplicationSyncWindowsResponse>(
+      `/api/v1/applications/${encodeURIComponent(applicationName)}/syncwindows`,
+      Object.keys(queryParams).length > 0 ? queryParams : undefined
+    );
+    const what = `get sync windows for application "${applicationName}"`;
+    assertOk(status, body, what);
+    // ArgoCD always sends canSync, including false. Without it the answer is unusable.
+    if (typeof body.canSync !== 'boolean') {
+      throw new Error(`Failed to ${what}: response has no boolean canSync`);
+    }
+    assertListFields(body, ['activeWindows', 'assignedWindows'], what);
+    return {
+      ...body,
+      activeWindows: body.activeWindows ?? [],
+      assignedWindows: body.assignedWindows ?? []
+    };
+  }
+
+  public async getAppProjectSyncWindows(projectName: string) {
+    const { status, body } = await this.client.get<ProjectSyncWindowsResponse>(
+      `/api/v1/projects/${encodeURIComponent(projectName)}/syncwindows`
+    );
+    const what = `get sync windows for project "${projectName}"`;
+    assertOk(status, body, what);
+    assertListFields(body, ['windows'], what);
+    return { ...body, windows: body.windows ?? [] };
   }
 
   public async createApplication(application: V1alpha1Application) {
