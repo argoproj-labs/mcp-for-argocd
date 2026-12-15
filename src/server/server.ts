@@ -1,6 +1,7 @@
 import { McpServer, ToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import packageJSON from '../../package.json' with { type: 'json' };
+import { ArgoCDHttpError } from '../argocd/http.js';
 import { ArgoCDClient } from '../argocd/client.js';
 import { z, ZodRawShape } from 'zod';
 import { V1alpha1Application, V1alpha1ResourceResult } from '../types/argocd-types.js';
@@ -487,6 +488,7 @@ export class Server extends McpServer {
       } catch (error) {
         return {
           isError: true,
+          ...(error instanceof ArgoCDHttpError && { _meta: { argocdHttpStatus: error.status } }),
           content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }]
         };
       }
