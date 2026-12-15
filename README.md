@@ -46,7 +46,7 @@ The server provides the following ArgoCD management tools:
 ### Application Management
 - `list_applications`: List and filter all applications
 - `get_application`: Get detailed information about a specific application
-- `get_application_diff`: Show resource drift from Argo CD’s last comparison and optionally include rendered desired manifests.
+- `get_application_diff`: Show resource drift from Argo CD’s last comparison.
 - `get_application_events`: Get events for a specific application
 - `create_application`: Create a new application
 - `update_application`: Update an existing application

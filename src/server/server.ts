@@ -146,7 +146,7 @@ export class Server extends McpServer {
     );
     this.addJsonOutputTool(
       'get_application_diff',
-      'Return cached application drift and optionally rendered desired manifests. Compare normalizedLiveState and predictedLiveState to explain changes. Set includeDesiredManifest and includeUnchanged to retrieve a target even when synced. Live-only resources may be retained during sync.',
+      'Show drift from Argo CD’s last comparison. Compare normalizedLiveState and predictedLiveState to explain changes.',
       {
         applicationName: z.string(),
         applicationNamespace: ApplicationNamespaceSchema.optional(),
@@ -160,28 +160,10 @@ export class Server extends McpServer {
           .optional()
           .describe(
             'Match the desired API version (e.g. v1 or apps/v1), falling back to live when unavailable.'
-          ),
-        includeDesiredManifest: z
-          .boolean()
-          .optional()
-          .describe('Include the rendered targetState from Argo CD. Defaults to false.'),
-        includeUnchanged: z
-          .boolean()
-          .optional()
-          .describe('Include unchanged resources alongside drift. Defaults to false.')
+          )
       },
       async (
-        {
-          applicationName,
-          applicationNamespace,
-          kind,
-          name,
-          namespace,
-          group,
-          version,
-          includeDesiredManifest,
-          includeUnchanged
-        },
+        { applicationName, applicationNamespace, kind, name, namespace, group, version },
         client
       ) => {
         const response = await client.getApplicationManagedResources(applicationName, {
@@ -191,11 +173,7 @@ export class Server extends McpServer {
           namespace,
           group
         });
-        return getApplicationDiff(response.items ?? [], {
-          version,
-          includeDesiredManifest,
-          includeUnchanged
-        });
+        return getApplicationDiff(response.items ?? [], version);
       }
     );
     this.addJsonOutputTool(

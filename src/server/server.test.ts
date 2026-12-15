@@ -266,7 +266,7 @@ test('get_application_diff does not treat an Argo CD API error as a clean applic
   assert.match(textOf(result), /403/);
 });
 
-test('get_application_diff retrieves a synced target and comparison in one filtered request', async (t) => {
+test('get_application_diff filters changed resources by API version in one request', async (t) => {
   const target = { apiVersion: 'apps/v1', kind: 'Deployment', spec: { replicas: 2 } };
   const predicted = { ...target, spec: { replicas: 2, revisionHistoryLimit: 10 } };
   const synced = {
@@ -275,7 +275,7 @@ test('get_application_diff retrieves a synced target and comparison in one filte
     group: 'apps',
     namespace: 'prod',
     targetState: JSON.stringify(target),
-    normalizedLiveState: JSON.stringify(predicted),
+    normalizedLiveState: JSON.stringify(target),
     predictedLiveState: JSON.stringify(predicted)
   };
   const request = t.mock.method(globalThis, 'fetch', async (url: URL) => {
@@ -288,7 +288,11 @@ test('get_application_diff retrieves a synced target and comparison in one filte
       group: 'apps'
     });
     return Response.json({
-      items: [synced, { ...synced, modified: true, targetState: '{"apiVersion":"apps/v1beta1"}' }]
+      items: [
+        synced,
+        { ...synced, modified: true },
+        { ...synced, modified: true, targetState: '{"apiVersion":"apps/v1beta1"}' }
+      ]
     });
   });
   const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
@@ -299,14 +303,12 @@ test('get_application_diff retrieves a synced target and comparison in one filte
     name: 'api',
     namespace: 'prod',
     group: 'apps',
-    version: 'v1',
-    includeDesiredManifest: true,
-    includeUnchanged: true
+    version: 'v1'
   });
   assert.equal(request.mock.callCount(), 1);
   assert.equal(result.isError, false);
   assert.deepEqual(JSON.parse(textOf(result)), {
-    totalChanged: 0,
+    totalChanged: 1,
     truncated: false,
     resources: [
       {
@@ -314,9 +316,8 @@ test('get_application_diff retrieves a synced target and comparison in one filte
         name: 'api',
         group: 'apps',
         namespace: 'prod',
-        status: 'unchanged',
-        targetState: target,
-        normalizedLiveState: predicted,
+        status: 'modified',
+        normalizedLiveState: target,
         predictedLiveState: predicted
       }
     ]
