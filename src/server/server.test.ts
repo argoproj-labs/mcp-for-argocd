@@ -265,3 +265,60 @@ test('get_application_diff does not treat an Argo CD API error as a clean applic
   assert.equal(result.isError, true);
   assert.match(textOf(result), /403/);
 });
+
+test('get_application_diff retrieves a synced target and comparison in one filtered request', async (t) => {
+  const target = { apiVersion: 'apps/v1', kind: 'Deployment', spec: { replicas: 2 } };
+  const predicted = { ...target, spec: { replicas: 2, revisionHistoryLimit: 10 } };
+  const synced = {
+    kind: 'Deployment',
+    name: 'api',
+    group: 'apps',
+    namespace: 'prod',
+    targetState: JSON.stringify(target),
+    normalizedLiveState: JSON.stringify(predicted),
+    predictedLiveState: JSON.stringify(predicted)
+  };
+  const request = t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    assert.equal(url.pathname, '/api/v1/applications/shop/managed-resources');
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      appNamespace: 'teams',
+      kind: 'Deployment',
+      name: 'api',
+      namespace: 'prod',
+      group: 'apps'
+    });
+    return Response.json({
+      items: [synced, { ...synced, modified: true, targetState: '{"apiVersion":"apps/v1beta1"}' }]
+    });
+  });
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  const result = await callTool(server, 'get_application_diff', {
+    applicationName: 'shop',
+    applicationNamespace: 'teams',
+    kind: 'Deployment',
+    name: 'api',
+    namespace: 'prod',
+    group: 'apps',
+    version: 'v1',
+    includeDesiredManifest: true,
+    includeUnchanged: true
+  });
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(result.isError, false);
+  assert.deepEqual(JSON.parse(textOf(result)), {
+    totalChanged: 0,
+    truncated: false,
+    resources: [
+      {
+        kind: 'Deployment',
+        name: 'api',
+        group: 'apps',
+        namespace: 'prod',
+        status: 'unchanged',
+        targetState: target,
+        normalizedLiveState: predicted,
+        predictedLiveState: predicted
+      }
+    ]
+  });
+});

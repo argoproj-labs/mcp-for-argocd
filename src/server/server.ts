@@ -146,16 +146,44 @@ export class Server extends McpServer {
     );
     this.addJsonOutputTool(
       'get_application_diff',
-      'Return Argo CD’s cached drift for the current application target. Compare normalizedLiveState and predictedLiveState for changed resources. Filter by kind, name, namespace or group if truncated. Live-only resources may be retained during sync.',
+      'Return cached application drift and optionally rendered desired manifests. Compare normalizedLiveState and predictedLiveState to explain changes. Set includeDesiredManifest and includeUnchanged to retrieve a target even when synced. Live-only resources may be retained during sync.',
       {
         applicationName: z.string(),
         applicationNamespace: ApplicationNamespaceSchema.optional(),
         kind: z.string().optional(),
         name: z.string().optional(),
         namespace: z.string().optional(),
-        group: z.string().optional()
+        group: z.string().optional(),
+        version: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Match the desired API version (e.g. v1 or apps/v1), falling back to live when unavailable.'
+          ),
+        includeDesiredManifest: z
+          .boolean()
+          .optional()
+          .describe('Include the rendered targetState from Argo CD. Defaults to false.'),
+        includeUnchanged: z
+          .boolean()
+          .optional()
+          .describe('Include unchanged resources alongside drift. Defaults to false.')
       },
-      async ({ applicationName, applicationNamespace, kind, name, namespace, group }, client) => {
+      async (
+        {
+          applicationName,
+          applicationNamespace,
+          kind,
+          name,
+          namespace,
+          group,
+          version,
+          includeDesiredManifest,
+          includeUnchanged
+        },
+        client
+      ) => {
         const response = await client.getApplicationManagedResources(applicationName, {
           appNamespace: applicationNamespace,
           kind,
@@ -163,7 +191,11 @@ export class Server extends McpServer {
           namespace,
           group
         });
-        return getApplicationDiff(response.items ?? []);
+        return getApplicationDiff(response.items ?? [], {
+          version,
+          includeDesiredManifest,
+          includeUnchanged
+        });
       }
     );
     this.addJsonOutputTool(

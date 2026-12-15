@@ -45,3 +45,33 @@ test('omits oversized state pairs and keeps the response within the UTF-8 byte b
   assert.ok(result.resources[1].predictedLiveState);
   assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 65536);
 });
+
+test('desired manifests are opt-in and independent of comparison availability', () => {
+  const desired = { apiVersion: 'apps/v1', kind: 'Deployment' };
+  const resource = { ...item, targetState: JSON.stringify(desired), predictedLiveState: undefined };
+  assert.equal(getApplicationDiff([resource]).resources[0].targetState, undefined);
+  const options = { includeDesiredManifest: true, version: 'apps/v1' };
+  const result = getApplicationDiff([resource, { ...resource, modified: false }], options);
+  assert.equal(result.resources.length, 1);
+  assert.deepEqual(result.resources[0].targetState, desired);
+  assert.equal(result.resources[0].comparisonUnavailable, true);
+  assert.equal(
+    getApplicationDiff([item], { includeDesiredManifest: true }).resources[0].targetUnavailable,
+    true
+  );
+});
+
+test('live-only resources match the live version and Secrets stay redacted', () => {
+  const live = { ...item, targetState: 'null', liveState: '{"apiVersion":"v1"}' };
+  const secret = { kind: 'Secret', targetState: '{"apiVersion":"v1","data":{"key":"private"}}' };
+  const result = getApplicationDiff([live, secret], {
+    includeDesiredManifest: true,
+    includeUnchanged: true,
+    version: 'v1'
+  });
+  assert.equal(result.totalChanged, 1);
+  assert.equal(result.resources[0].targetState, null);
+  assert.equal(result.resources[1].redacted, true);
+  assert.equal(result.resources[1].targetState, undefined);
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+});
