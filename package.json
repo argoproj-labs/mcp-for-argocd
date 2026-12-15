@@ -53,6 +53,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "dotenv": "^16.6.1",
     "express": "^5.3.0",
+    "jose": "^6.2.2",
     "pino": "^9.14.0",
     "yargs": "^17.7.3",
     "zod": "^4.6.7"
