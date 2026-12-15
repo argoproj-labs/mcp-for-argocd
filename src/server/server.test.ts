@@ -176,16 +176,28 @@ test('with no default token, an overridden URL still resolves only from the regi
   assert.match(textOf(result), /Missing required ArgoCD API token/);
 });
 
-test('non-JSON errors fall back to the HTTP status', async (t) => {
+test('tools preserve non-JSON errors and fall back to HTTP status for empty or unreadable bodies', async (t) => {
   const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
-  let status = 401;
-  t.mock.method(globalThis, 'fetch', async () => new Response('private details', { status }));
-  for (status of [401, 403, 404, 503]) {
+  const unreadable = new Response('unavailable', { status: 503 });
+  await unreadable.text();
+  const responses = [
+    new Response('unauthorized', { status: 401 }),
+    new Response('<html>Forbidden</html>', { status: 403 }),
+    new Response(null, { status: 404 }),
+    unreadable
+  ];
+  t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  for (const [status, text] of [
+    [401, 'unauthorized'],
+    [403, '<html>Forbidden</html>'],
+    [404, 'Argo CD returned HTTP 404'],
+    [503, 'Argo CD returned HTTP 503']
+  ]) {
     const result = await callTool(server, 'get_application', { applicationName: 'test' });
     assert.deepEqual(result, {
       isError: true,
       _meta: { argocdHttpStatus: status },
-      content: [{ type: 'text', text: `Argo CD returned HTTP ${status}` }]
+      content: [{ type: 'text', text }]
     });
   }
 });

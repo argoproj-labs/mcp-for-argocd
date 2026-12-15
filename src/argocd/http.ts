@@ -11,7 +11,7 @@ export class ArgoCDHttpError extends Error {
     readonly status: number,
     body?: string
   ) {
-    super(body ?? `Argo CD returned HTTP ${status}`);
+    super(body || `Argo CD returned HTTP ${status}`);
   }
 }
 
@@ -45,14 +45,7 @@ export class HttpClient {
       headers: { ...init?.headers, ...this.headers }
     });
     if (!response.ok) {
-      let body: string;
-      try {
-        body = await response.text();
-        // Validate JSON but preserve the original text, including large integers.
-        JSON.parse(body);
-      } catch {
-        throw new ArgoCDHttpError(response.status);
-      }
+      const body = await response.text().catch(() => undefined);
       throw new ArgoCDHttpError(response.status, body);
     }
     return response;
