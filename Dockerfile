@@ -4,9 +4,11 @@ ENV PATH="$PNPM_HOME:$PATH"
 # Run pnpm non-interactively: without a TTY, pnpm 10 otherwise aborts when it
 # needs to purge node_modules (ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY).
 ENV CI=true
-RUN corepack enable
 COPY . /app
 WORKDIR /app
+# Node.js images from 25 on don't bundle corepack, so install the pnpm version
+# that package.json pins with npm.
+RUN npm install -g "$(node -p "require('./package.json').packageManager")"
 
 FROM base AS prod-deps
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --prod --frozen-lockfile
@@ -20,9 +22,9 @@ FROM --platform=$BUILDPLATFORM node:24-slim AS build
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 ENV CI=true
-RUN corepack enable
 COPY . /app
 WORKDIR /app
+RUN npm install -g "$(node -p "require('./package.json').packageManager")"
 RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
 RUN pnpm run build
 
