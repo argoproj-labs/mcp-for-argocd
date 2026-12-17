@@ -1,6 +1,7 @@
 import { McpServer, ToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js';
 
 import packageJSON from '../../package.json' with { type: 'json' };
+import { getApplicationDiff } from '../argocd/diff.js';
 import { ArgoCDHttpError } from '../argocd/http.js';
 import { ArgoCDClient } from '../argocd/client.js';
 import { z, ZodRawShape } from 'zod';
@@ -143,6 +144,38 @@ export class Server extends McpServer {
       },
       async ({ applicationName, applicationNamespace }, client) =>
         await client.getApplicationResourceTree(applicationName, applicationNamespace)
+    );
+    this.addJsonOutputTool(
+      'get_application_diff',
+      'Show drift from Argo CD’s last comparison. Compare normalizedLiveState and predictedLiveState to explain changes.',
+      {
+        applicationName: z.string(),
+        applicationNamespace: ApplicationNamespaceSchema.optional(),
+        kind: z.string().optional(),
+        name: z.string().optional(),
+        namespace: z.string().optional(),
+        group: z.string().optional(),
+        version: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Match the desired API version (e.g. v1 or apps/v1), falling back to live when unavailable.'
+          )
+      },
+      async (
+        { applicationName, applicationNamespace, kind, name, namespace, group, version },
+        client
+      ) => {
+        const response = await client.getApplicationManagedResources(applicationName, {
+          appNamespace: applicationNamespace,
+          kind,
+          name,
+          namespace,
+          group
+        });
+        return getApplicationDiff(response.items ?? [], version);
+      }
     );
     this.addJsonOutputTool(
       'get_application_managed_resources',
