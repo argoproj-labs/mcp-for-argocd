@@ -51,7 +51,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "dotenv": "^16.6.1",
+    "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "pino": "^9.14.0",
     "yargs": "^17.7.3",
