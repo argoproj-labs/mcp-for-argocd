@@ -263,7 +263,11 @@ test('get_application_diff does not treat an Argo CD API error as a clean applic
   const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
   const result = await callTool(server, 'get_application_diff', { applicationName: 'shop' });
   assert.equal(result.isError, true);
-  assert.match(textOf(result), /403/);
+  assert.deepEqual(result, {
+    isError: true,
+    _meta: { argocdHttpStatus: 403 },
+    content: [{ type: 'text', text: JSON.stringify({ message: 'private' }) }]
+  });
 });
 
 test('get_application_diff filters changed resources by API version in one request', async (t) => {
@@ -322,4 +326,54 @@ test('get_application_diff filters changed resources by API version in one reque
       }
     ]
   });
+});
+
+test('tools preserve non-JSON errors and fall back to HTTP status for empty or unreadable bodies', async (t) => {
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  const unreadable = new Response('unavailable', { status: 503 });
+  await unreadable.text();
+  const responses = [
+    new Response('unauthorized', { status: 401 }),
+    new Response('<html>Forbidden</html>', { status: 403 }),
+    new Response(null, { status: 404 }),
+    unreadable
+  ];
+  t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  for (const [status, text] of [
+    [401, 'unauthorized'],
+    [403, '<html>Forbidden</html>'],
+    [404, 'Argo CD returned HTTP 404'],
+    [503, 'Argo CD returned HTTP 503']
+  ]) {
+    const result = await callTool(server, 'get_application', { applicationName: 'test' });
+    assert.deepEqual(result, {
+      isError: true,
+      _meta: { argocdHttpStatus: status },
+      content: [{ type: 'text', text }]
+    });
+  }
+});
+
+test('regular and streaming tools return the complete Argo CD JSON error', async (t) => {
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  const body = JSON.stringify({
+    error: 'permission denied',
+    code: 7,
+    message: 'permission denied',
+    details: [{ reason: 'x'.repeat(70000), resource: 'test' }]
+  });
+  t.mock.method(globalThis, 'fetch', async () => new Response(body, { status: 403 }));
+  for (const tool of ['get_application', 'get_application_workload_logs']) {
+    const result = await callTool(server, tool, {
+      applicationName: 'test',
+      applicationNamespace: 'argocd',
+      resourceRef: { kind: 'Pod', name: 'api', namespace: 'prod', group: '', version: 'v1' },
+      container: 'api'
+    });
+    assert.deepEqual(result, {
+      isError: true,
+      _meta: { argocdHttpStatus: 403 },
+      content: [{ type: 'text', text: body }]
+    });
+  }
 });
