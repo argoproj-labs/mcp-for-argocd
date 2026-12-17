@@ -39,14 +39,14 @@ jobs:
             }
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@9913a7f286035e7f7d4e6649a9e524bd93b5c315
+        uses: docker/login-action@15293208dda6d3575e67b9dd50cd00fe0c534a3c
         with:
           registry: ${{ env.GHCR_REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log in to Quay.io
-        uses: docker/login-action@9913a7f286035e7f7d4e6649a9e524bd93b5c315
+        uses: docker/login-action@15293208dda6d3575e67b9dd50cd00fe0c534a3c
         with:
           registry: ${{ env.QUAY_REGISTRY }}
           username: ${{ secrets.QUAY_USERNAME }}
@@ -69,7 +69,7 @@ jobs:
 
       - name: Build and push Docker image
         id: push
-        uses: docker/build-push-action@b365ddf7460bdab521215460372cb6137e294797
+        uses: docker/build-push-action@bbdb20e165688fafef04caec37fc397b827047ea
         with:
           context: .
           push: true
