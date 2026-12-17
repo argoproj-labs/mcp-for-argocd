@@ -64,7 +64,7 @@
     "@types/node": "^22.14.1",
     "@types/yargs": "^17.0.33",
     "dtsgenerator": "^3.19.2",
-    "eslint": "^9.25.0",
+    "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.2",
     "eslint-plugin-prettier": "^5.2.6",
     "prettier": "3.5.3",
