@@ -15,11 +15,7 @@ import {
 } from '../types/argocd-types.js';
 import { HttpClient } from './http.js';
 
-const assertOk = (status: number, body: unknown, what: string) => {
-  if (status < 200 || status >= 300) {
-    const message = (body as { message?: string } | null)?.message;
-    throw new Error(`Failed to ${what}: HTTP ${status}${message ? ` - ${message}` : ''}`);
-  }
+const assertObjectBody = (body: unknown, what: string) => {
   // `{}` can be a valid "no windows" answer, but null or an array is malformed.
   if (body === null || typeof body !== 'object' || Array.isArray(body)) {
     throw new Error(`Failed to ${what}: unexpected response body`);
@@ -119,9 +115,8 @@ export class ArgoCDClient {
   }
 
   // The sync windows endpoints omit empty fields from their JSON, so the window lists
-  // can be absent. Normalize them to explicit empty lists. A non-2xx response is an
-  // error, never "no windows": http.ts does not throw on error statuses, so check here
-  // before normalizing.
+  // can be absent. Normalize them to explicit empty lists. An error status never reaches
+  // this point: http.ts throws on it, so it cannot be read as "no windows".
   public async getApplicationSyncWindows(
     applicationName: string,
     options?: { appNamespace?: string; project?: string }
@@ -130,12 +125,12 @@ export class ArgoCDClient {
     if (options?.appNamespace) queryParams.appNamespace = options.appNamespace;
     if (options?.project) queryParams.project = options.project;
 
-    const { status, body } = await this.client.get<ApplicationSyncWindowsResponse>(
+    const { body } = await this.client.get<ApplicationSyncWindowsResponse>(
       `/api/v1/applications/${encodeURIComponent(applicationName)}/syncwindows`,
       Object.keys(queryParams).length > 0 ? queryParams : undefined
     );
     const what = `get sync windows for application "${applicationName}"`;
-    assertOk(status, body, what);
+    assertObjectBody(body, what);
     // ArgoCD always sends canSync, including false. Without it the answer is unusable.
     if (typeof body.canSync !== 'boolean') {
       throw new Error(`Failed to ${what}: response has no boolean canSync`);
@@ -149,11 +144,11 @@ export class ArgoCDClient {
   }
 
   public async getAppProjectSyncWindows(projectName: string) {
-    const { status, body } = await this.client.get<ProjectSyncWindowsResponse>(
+    const { body } = await this.client.get<ProjectSyncWindowsResponse>(
       `/api/v1/projects/${encodeURIComponent(projectName)}/syncwindows`
     );
     const what = `get sync windows for project "${projectName}"`;
-    assertOk(status, body, what);
+    assertObjectBody(body, what);
     assertListFields(body, ['windows'], what);
     return { ...body, windows: body.windows ?? [] };
   }

@@ -78,8 +78,8 @@ test('sync window reads fail on an error status instead of reporting no windows'
   // An unreadable state must never look like "no windows" (and canSync must not default).
   const { client } = await startArgoCD(403, { code: 7, message: 'permission denied' });
 
-  await assert.rejects(client.getAppProjectSyncWindows('default'), /HTTP 403 - permission denied/);
-  await assert.rejects(client.getApplicationSyncWindows('guestbook'), /HTTP 403/);
+  await assert.rejects(client.getAppProjectSyncWindows('default'), /permission denied/);
+  await assert.rejects(client.getApplicationSyncWindows('guestbook'), /permission denied/);
 });
 
 test('sync window reads reject a null body on 200 instead of throwing a TypeError', async () => {
