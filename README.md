@@ -44,13 +44,37 @@ The server provides the following ArgoCD management tools:
 - `get_appproject`: Get detailed information about a specific AppProject (project)
 
 ### Application Management
-- `list_applications`: List and filter all applications
+- `list_applications`: List and filter applications by name (`search`), health status (`health_status`) and sync status (`sync_status`), with pagination (`limit`, `offset`)
 - `get_application`: Get detailed information about a specific application
 - `get_application_events`: Get events for a specific application
 - `create_application`: Create a new application
 - `update_application`: Update an existing application
 - `delete_application`: Delete an application
 - `sync_application`: Trigger a sync operation on an application
+
+#### Filtering applications
+
+`list_applications` narrows its result before it applies `limit` and `offset`, so `totalItems` and `hasMore` describe the filtered list:
+
+| Argument | Values | Notes |
+|---|---|---|
+| `search` | a string | Partial match on the application name, done by Argo CD. No glob patterns. |
+| `health_status` | list of `Healthy`, `Progressing`, `Degraded`, `Suspended`, `Missing`, `Unknown` | An application with no health status counts as `Unknown`. |
+| `sync_status` | list of `Synced`, `OutOfSync`, `Unknown` | An application with no sync status counts as `Unknown`. |
+
+A list matches any of its values; an application must match every argument you give. The two status filters are applied by this server, because the Argo CD list endpoint has no health or sync filter: it still reads the whole list from Argo CD, and only the matching applications are returned to the client. That is what keeps the response small on an instance with thousands of applications.
+
+For example, to list the applications that are degraded:
+
+```json
+{
+  "method": "tools/call",
+  "params": {
+    "name": "list_applications",
+    "arguments": { "health_status": ["Degraded"] }
+  }
+}
+```
 
 ### Resource Management
 - `get_application_resource_tree`: Get the resource tree for a specific application

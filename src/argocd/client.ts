@@ -24,32 +24,48 @@ export class ArgoCDClient {
     this.client = new HttpClient(this.baseUrl, this.apiToken);
   }
 
-  public async listApplications(params?: { search?: string; limit?: number; offset?: number }) {
+  public async listApplications(params?: {
+    search?: string;
+    healthStatus?: string[];
+    syncStatus?: string[];
+    limit?: number;
+    offset?: number;
+  }) {
     const { body } = await this.client.get<V1alpha1ApplicationList>(
       `/api/v1/applications`,
       params?.search ? { search: params.search } : undefined
     );
 
+    // Argo CD's list endpoint has no health or sync filter, so filter here,
+    // before the heavy fields are stripped and before pagination, so that
+    // totalItems and hasMore describe the filtered set.
+    const healthStatuses = params?.healthStatus?.length ? new Set(params.healthStatus) : undefined;
+    const syncStatuses = params?.syncStatus?.length ? new Set(params.syncStatus) : undefined;
+    const matchingItems = (body.items ?? []).filter(
+      (app) =>
+        (!healthStatuses || healthStatuses.has(app.status?.health?.status ?? 'Unknown')) &&
+        (!syncStatuses || syncStatuses.has(app.status?.sync?.status ?? 'Unknown'))
+    );
+
     // Strip heavy fields to reduce token usage
-    const strippedItems =
-      body.items?.map((app) => ({
-        metadata: {
-          name: app.metadata?.name,
-          namespace: app.metadata?.namespace,
-          labels: app.metadata?.labels,
-          creationTimestamp: app.metadata?.creationTimestamp
-        },
-        spec: {
-          project: app.spec?.project,
-          source: app.spec?.source,
-          destination: app.spec?.destination
-        },
-        status: {
-          sync: app.status?.sync,
-          health: app.status?.health,
-          summary: app.status?.summary
-        }
-      })) ?? [];
+    const strippedItems = matchingItems.map((app) => ({
+      metadata: {
+        name: app.metadata?.name,
+        namespace: app.metadata?.namespace,
+        labels: app.metadata?.labels,
+        creationTimestamp: app.metadata?.creationTimestamp
+      },
+      spec: {
+        project: app.spec?.project,
+        source: app.spec?.source,
+        destination: app.spec?.destination
+      },
+      status: {
+        sync: app.status?.sync,
+        health: app.status?.health,
+        summary: app.status?.summary
+      }
+    }));
 
     // Apply pagination
     const start = params?.offset ?? 0;
