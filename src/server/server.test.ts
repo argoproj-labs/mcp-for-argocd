@@ -225,3 +225,76 @@ test('regular and streaming tools return the complete Argo CD JSON error', async
     });
   }
 });
+
+const LIST_APPLICATIONS_RESPONSE = JSON.stringify({
+  items: [
+    {
+      metadata: { name: 'api' },
+      status: { health: { status: 'Healthy' }, sync: { status: 'Synced' } }
+    },
+    {
+      metadata: { name: 'web' },
+      status: { health: { status: 'Degraded' }, sync: { status: 'OutOfSync' } }
+    },
+    {
+      metadata: { name: 'worker' },
+      status: { health: { status: 'Degraded' }, sync: { status: 'Synced' } }
+    }
+  ]
+});
+
+test('list_applications passes health_status and sync_status to the filter', async (t) => {
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  const fetchMock = t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response(LIST_APPLICATIONS_RESPONSE)
+  );
+
+  const degraded = JSON.parse(
+    textOf(await callTool(server, 'list_applications', { health_status: ['Degraded'] }))
+  );
+  assert.deepEqual(
+    degraded.items.map((item: { metadata: { name: string } }) => item.metadata.name),
+    ['web', 'worker']
+  );
+  assert.equal(degraded.metadata.totalItems, 2);
+
+  const both = JSON.parse(
+    textOf(
+      await callTool(server, 'list_applications', {
+        health_status: ['Degraded'],
+        sync_status: ['OutOfSync']
+      })
+    )
+  );
+  assert.deepEqual(
+    both.items.map((item: { metadata: { name: string } }) => item.metadata.name),
+    ['web']
+  );
+
+  // The status filters are applied by the server: they are never sent to Argo CD.
+  for (const call of fetchMock.mock.calls) {
+    const url = String(call.arguments[0]);
+    assert.doesNotMatch(url, /health|sync/i);
+  }
+});
+
+test('list_applications input schema accepts only Argo CD status values', () => {
+  const server = createServer({ argocdBaseUrl: DEFAULT_BASE_URL, argocdApiToken: DEFAULT_TOKEN });
+  const registered = (
+    server as unknown as {
+      _registeredTools: Record<
+        string,
+        { inputSchema: { safeParse: (value: unknown) => { success: boolean } } }
+      >;
+    }
+  )._registeredTools;
+  const schema = registered['list_applications'].inputSchema;
+  assert.equal(schema.safeParse({ health_status: ['Degraded', 'Progressing'] }).success, true);
+  assert.equal(schema.safeParse({ sync_status: ['OutOfSync'] }).success, true);
+  assert.equal(schema.safeParse({}).success, true);
+  assert.equal(schema.safeParse({ health_status: ['Broken'] }).success, false);
+  assert.equal(schema.safeParse({ sync_status: ['Degraded'] }).success, false);
+  assert.equal(schema.safeParse({ health_status: 'Degraded' }).success, false);
+});

@@ -77,6 +77,18 @@ export class Server extends McpServer {
           .describe(
             'Search applications by name. This is a partial match on the application name and does not support glob patterns (e.g. "*"). Optional.'
           ),
+        health_status: z
+          .array(z.enum(['Healthy', 'Progressing', 'Degraded', 'Suspended', 'Missing', 'Unknown']))
+          .optional()
+          .describe(
+            'Only return applications whose health status is one of these, e.g. ["Degraded"]. An application without a health status counts as "Unknown". Applied before limit and offset. Optional.'
+          ),
+        sync_status: z
+          .array(z.enum(['Synced', 'OutOfSync', 'Unknown']))
+          .optional()
+          .describe(
+            'Only return applications whose sync status is one of these, e.g. ["OutOfSync"]. An application without a sync status counts as "Unknown". Combined with health_status, an application must match both. Applied before limit and offset. Optional.'
+          ),
         limit: z
           .number()
           .int()
@@ -94,9 +106,11 @@ export class Server extends McpServer {
             'Number of applications to skip before returning results. Use with limit for pagination. Optional.'
           )
       },
-      async ({ search, limit, offset }, client) =>
+      async ({ search, health_status, sync_status, limit, offset }, client) =>
         await client.listApplications({
           search: search ?? undefined,
+          healthStatus: health_status ?? undefined,
+          syncStatus: sync_status ?? undefined,
           limit,
           offset
         })
