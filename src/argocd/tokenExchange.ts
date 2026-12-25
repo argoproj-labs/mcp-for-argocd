@@ -15,6 +15,16 @@ import { logger } from '../logging/logging.js';
 const GRANT_TYPE_TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange';
 const TOKEN_TYPE_ACCESS_TOKEN = 'urn:ietf:params:oauth:token-type:access_token';
 
+// What the exchange may ask for. ArgoCD can only read a JWT, and providers name
+// one differently: authentik and Keycloak answer access_token with a JWT, while
+// ZITADEL answers it with an opaque token and issues a JWT access token for jwt.
+// Nothing else is offered: an ID or refresh token is not a credential for an API.
+export const REQUESTED_TOKEN_TYPES = {
+  access_token: TOKEN_TYPE_ACCESS_TOKEN,
+  jwt: 'urn:ietf:params:oauth:token-type:jwt'
+} as const;
+export type RequestedTokenType = keyof typeof REQUESTED_TOKEN_TYPES;
+
 const NETWORK_TIMEOUT_MS = 10_000;
 
 export class TokenExchangeError extends Error {
@@ -30,6 +40,8 @@ export type TokenExchangeOptions = {
   clientId: string;
   audience: string;
   scope: string;
+  // Defaults to access_token.
+  requestedTokenType?: RequestedTokenType;
   fetchImpl?: typeof fetch;
   // Milliseconds since the epoch; injectable for tests.
   now?: () => number;
@@ -71,12 +83,14 @@ export class TokenExchanger {
   private readonly now: () => number;
   private readonly skewMs: number;
   private readonly maxEntries: number;
+  private readonly requestedTokenType: RequestedTokenType;
 
   constructor(private readonly options: TokenExchangeOptions) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? Date.now;
     this.skewMs = (options.refreshSkewSeconds ?? 30) * 1000;
     this.maxEntries = options.maxEntries ?? 1000;
+    this.requestedTokenType = options.requestedTokenType ?? 'access_token';
   }
 
   // The ArgoCD token for this user token, exchanged at most once while it is fresh.
@@ -153,6 +167,7 @@ export class TokenExchanger {
 
   private async exchange(subjectToken: string): Promise<Exchanged> {
     const endpoint = await this.options.tokenEndpoint();
+    const requestedTokenType = REQUESTED_TOKEN_TYPES[this.requestedTokenType];
     // No `resource` parameter (RFC 8707): authentik refuses an exchange that
     // carries one with invalid_target. The target is named by `audience`.
     const body = new URLSearchParams({
@@ -160,9 +175,9 @@ export class TokenExchanger {
       client_id: this.options.clientId,
       subject_token: subjectToken,
       subject_token_type: TOKEN_TYPE_ACCESS_TOKEN,
-      // Asked for explicitly: left out, a provider may pick another type (the
-      // generic jwt one, say), which would then be refused below.
-      requested_token_type: TOKEN_TYPE_ACCESS_TOKEN,
+      // Asked for explicitly: left out, a provider may pick another type, which
+      // would then be refused below.
+      requested_token_type: requestedTokenType,
       audience: this.options.audience,
       scope: this.options.scope
     });
@@ -218,14 +233,14 @@ export class TokenExchanger {
       );
     }
     // Required by RFC 8693, and authentik has sent it since its first release
-    // with token exchange (2026.8).
-    if (issuedTokenType !== TOKEN_TYPE_ACCESS_TOKEN) {
+    // with token exchange (2026.8). It must be the type that was asked for.
+    if (issuedTokenType !== requestedTokenType) {
       throw new TokenExchangeError(
         `The token exchange issued ${
           typeof issuedTokenType === 'string'
             ? `a ${issuedTokenType.slice(0, 80)} token`
             : 'a token without issued_token_type'
-        }, not an access token.`
+        }, not ${this.requestedTokenType === 'jwt' ? 'the JWT asked for' : 'an access token'}.`
       );
     }
     if (expiresIn === undefined) return { token };

@@ -4,6 +4,7 @@ import { InvalidTokenError, ServerError } from '@modelcontextprotocol/sdk/server
 import type { OAuthTokenVerifier } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { getOAuthProtectedResourceMetadataUrl } from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { REQUESTED_TOKEN_TYPES, type RequestedTokenType } from '../argocd/tokenExchange.js';
 import { isLoopbackAddress } from './security.js';
 
 // OAuth resource-server mode for the http transport.
@@ -27,6 +28,7 @@ export const OAUTH_ENV = {
   exchangeAudience: 'ARGOCD_TOKEN_EXCHANGE_AUDIENCE',
   exchangeScope: 'ARGOCD_TOKEN_EXCHANGE_SCOPE',
   exchangeClientId: 'ARGOCD_TOKEN_EXCHANGE_CLIENT_ID',
+  exchangeRequestedTokenType: 'ARGOCD_TOKEN_EXCHANGE_REQUESTED_TOKEN_TYPE',
   tokenTypeCheck: 'MCP_OAUTH_TOKEN_TYPE_CHECK'
 } as const;
 
@@ -68,6 +70,7 @@ export type OAuthConfig = {
     audience: string;
     scope: string;
     clientId: string;
+    requestedTokenType: RequestedTokenType;
   };
 };
 
@@ -111,6 +114,17 @@ const tokenTypeCheckOf = (env: Env): TokenTypeCheck => {
   if (value === undefined) return 'at+jwt';
   if ((TOKEN_TYPE_CHECKS as readonly string[]).includes(value)) return value as TokenTypeCheck;
   throw new Error(`${OAUTH_ENV.tokenTypeCheck} must be one of ${TOKEN_TYPE_CHECKS.join(', ')}.`);
+};
+
+// access_token unless the operator picks jwt. The full RFC 8693 identifier is
+// accepted as well as its last part.
+const requestedTokenTypeOf = (env: Env): RequestedTokenType => {
+  const value = valueOf(env, OAUTH_ENV.exchangeRequestedTokenType)?.toLowerCase();
+  if (value === undefined) return 'access_token';
+  const types = Object.keys(REQUESTED_TOKEN_TYPES) as RequestedTokenType[];
+  const type = types.find((name) => value === name || value === REQUESTED_TOKEN_TYPES[name]);
+  if (type) return type;
+  throw new Error(`${OAUTH_ENV.exchangeRequestedTokenType} must be one of ${types.join(', ')}.`);
 };
 
 // Read the OAuth configuration from the environment. Returns undefined when none
@@ -160,7 +174,8 @@ export const resolveOAuthConfig = (env: Env = process.env): OAuthConfig | undefi
       scope: words(valueOf(env, OAUTH_ENV.exchangeScope) ?? DEFAULT_EXCHANGE_SCOPE).join(' '),
       // In authentik (observed with 2026.8) an access token's audience is the
       // client ID it was issued to, and the exchange must be asked for by that client.
-      clientId: valueOf(env, OAUTH_ENV.exchangeClientId) ?? audience
+      clientId: valueOf(env, OAUTH_ENV.exchangeClientId) ?? audience,
+      requestedTokenType: requestedTokenTypeOf(env)
     }
   };
 };

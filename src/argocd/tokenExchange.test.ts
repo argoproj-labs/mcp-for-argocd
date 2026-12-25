@@ -281,7 +281,7 @@ test('a missing issued_token_type is rejected', async () => {
   await assert.rejects(exchanger.getToken('s'), /without issued_token_type, not an access token/);
 });
 
-test('the generic jwt token type is rejected', async () => {
+test('the generic jwt token type is rejected unless it was asked for', async () => {
   const { exchanger } = setup(() =>
     json(200, {
       access_token: 'x',
@@ -291,4 +291,29 @@ test('the generic jwt token type is rejected', async () => {
     })
   );
   await assert.rejects(exchanger.getToken('s'), /not an access token/);
+});
+
+// ZITADEL: access_token gets an opaque token there, jwt a JWT access token.
+const issued = (type: string) =>
+  json(200, {
+    access_token: 'x',
+    token_type: 'Bearer',
+    issued_token_type: `urn:ietf:params:oauth:token-type:${type}`,
+    expires_in: 300
+  });
+
+test('requestedTokenType jwt asks for the jwt type and accepts it', async () => {
+  const { calls, exchanger } = setup(() => issued('jwt'), { requestedTokenType: 'jwt' });
+  assert.equal(await exchanger.getToken('s'), 'x');
+  const { form } = calls[0];
+  assert.equal(form.get('requested_token_type'), 'urn:ietf:params:oauth:token-type:jwt');
+  assert.equal(form.get('subject_token_type'), 'urn:ietf:params:oauth:token-type:access_token');
+});
+
+test('requestedTokenType jwt refuses any other issued type', async () => {
+  for (const type of ['access_token', 'id_token']) {
+    const { exchanger } = setup(() => issued(type), { requestedTokenType: 'jwt' });
+    await assert.rejects(exchanger.getToken('s'), /not the JWT asked for/);
+    assert.equal(exchanger.size, 0);
+  }
 });

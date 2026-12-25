@@ -167,6 +167,7 @@ const setUpOAuth = (oauth: OAuthConfig, deps: OAuthDependencies = {}) => {
     clientId: oauth.exchange.clientId,
     audience: oauth.exchange.audience,
     scope: oauth.exchange.scope,
+    requestedTokenType: oauth.exchange.requestedTokenType,
     fetchImpl: deps.fetchImpl
   });
   // Surface a wrong issuer or an unreachable provider in the log at startup

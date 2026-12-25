@@ -323,6 +323,7 @@ argocd-mcp ──Bearer (exchanged token)──► ArgoCD
 | `MCP_OAUTH_SCOPES` | no | `openid profile email offline_access` | The scopes clients are told to ask for. `offline_access` gives them a refresh token. |
 | `ARGOCD_TOKEN_EXCHANGE_SCOPE` | no | `openid profile email` | The scopes asked for in the exchange. It must include whatever puts the `groups` claim ArgoCD's RBAC reads into the token. |
 | `ARGOCD_TOKEN_EXCHANGE_CLIENT_ID` | no | defaults to `MCP_OAUTH_AUDIENCE` | The client ID the exchange is requested under. It must be a public client: no client secret is sent, so a confidential client (Keycloak's standard token exchange, for one) refuses the exchange. |
+| `ARGOCD_TOKEN_EXCHANGE_REQUESTED_TOKEN_TYPE` | no | `access_token` | The token type the exchange asks for: `access_token` (the default) or `jwt`, or the full `urn:ietf:params:oauth:token-type:...` identifier. ArgoCD can only read a JWT, so use `jwt` for a provider that answers `access_token` with an opaque token, such as ZITADEL. Keycloak refuses `jwt`. The provider must issue the type that was asked for. |
 | `MCP_OAUTH_TOKEN_TYPE_CHECK` | no | `at+jwt` | How access tokens are told apart from ID tokens. `at+jwt` (the default) requires the RFC 9068 header `typ: at+jwt`. `scope` requires a `scope` claim instead, and refuses Keycloak's ID tokens (payload `typ: "ID"`): use it only for a provider that sets no `at+jwt` header, such as authentik (2026.8), and only if that provider keeps `scope` out of its ID tokens. |
 
 ```bash
@@ -363,6 +364,30 @@ The identity provider has to support the exchange, and register the MCP clients'
 - ArgoCD's provider listing it in `jwt_federation_providers`.
 - The exchange asking for `profile`, which carries `groups`. authentik does not carry the scope over from the token being exchanged.
 - `MCP_OAUTH_TOKEN_TYPE_CHECK=scope`, since authentik sets no `at+jwt` header on access tokens. Its ID tokens carry no `scope` unless a custom scope mapping emits one with "Include claims in id_token" on, so leave that combination out.
+
+For ZITADEL (v4.23.2):
+
+- A public application for the MCP server (authentication method "None"), in the same project as ArgoCD's application, with JWT access tokens, the grant types authorization code, refresh token and token exchange, and the redirect URIs of the clients. `MCP_OAUTH_AUDIENCE` is its client ID, and `ARGOCD_TOKEN_EXCHANGE_AUDIENCE` is the client ID of ArgoCD's application.
+- `ARGOCD_TOKEN_EXCHANGE_REQUESTED_TOKEN_TYPE=jwt`. With `access_token`, ZITADEL issues an opaque token and ArgoCD answers `token is malformed`.
+- `MCP_OAUTH_TOKEN_TYPE_CHECK=scope`, and an Action that adds the `scope` claim, since ZITADEL's access tokens carry neither an `at+jwt` header nor a `scope` claim. Attach it to the flow "Complement Token", trigger "Pre access token creation" only. On "Pre Userinfo creation" it would put `scope` into ID tokens as well, and they would no longer be refused.
+- An Action on the same trigger that adds a `groups` claim, since ZITADEL sends roles as an object and ArgoCD's RBAC reads a list. Without it users can sign in but have no groups. "Assert Roles on Authentication" must be on for the project, or the Action sees no roles.
+
+```js
+function addScope(ctx, api) {
+  api.v1.claims.setClaim('scope', 'openid profile email');
+}
+
+function addGroups(ctx, api) {
+  if (!ctx.v1.user.grants || !ctx.v1.user.grants.grants) return;
+  var groups = [];
+  ctx.v1.user.grants.grants.forEach(function (grant) {
+    // Only this project's roles: another project may have a role of the same name.
+    if (grant.projectId !== '<ID of the project ArgoCD is in>') return;
+    grant.roles.forEach(function (role) { groups.push(role); });
+  });
+  api.v1.claims.setClaim('groups', groups);
+}
+```
 
 ### Read Only Mode
 

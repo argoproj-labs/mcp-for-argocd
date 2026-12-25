@@ -55,7 +55,8 @@ test('resolveOAuthConfig applies defaults and keeps the issuer as written', () =
   assert.deepEqual(config.exchange, {
     audience: 'argocd',
     scope: 'openid profile email',
-    clientId: AUDIENCE
+    clientId: AUDIENCE,
+    requestedTokenType: 'access_token'
   });
   assert.equal(
     resolveOAuthConfig({ ...base, MCP_OAUTH_ISSUER: 'https://i.example.com/x' })!.issuer,
@@ -94,7 +95,8 @@ for (const name of [
   ...Object.keys(base),
   'MCP_OAUTH_SCOPES',
   'ARGOCD_TOKEN_EXCHANGE_SCOPE',
-  'ARGOCD_TOKEN_EXCHANGE_CLIENT_ID'
+  'ARGOCD_TOKEN_EXCHANGE_CLIENT_ID',
+  'ARGOCD_TOKEN_EXCHANGE_REQUESTED_TOKEN_TYPE'
 ]) {
   test(`resolveOAuthConfig rejects an empty ${name}`, () => {
     assert.throws(() => resolveOAuthConfig({ ...base, [name]: '' }), /empty/);
@@ -341,6 +343,25 @@ test('MCP_OAUTH_TOKEN_TYPE_CHECK defaults to at+jwt; scope must be chosen', () =
     assert.throws(
       () => resolveOAuthConfig({ ...base, MCP_OAUTH_TOKEN_TYPE_CHECK: bad }),
       /MCP_OAUTH_TOKEN_TYPE_CHECK must be one of at\+jwt, scope/
+    );
+  }
+});
+
+test('ARGOCD_TOKEN_EXCHANGE_REQUESTED_TOKEN_TYPE takes access_token or jwt, short or full', () => {
+  const name = 'ARGOCD_TOKEN_EXCHANGE_REQUESTED_TOKEN_TYPE';
+  const urn = 'urn:ietf:params:oauth:token-type:';
+  for (const type of ['access_token', 'jwt']) {
+    for (const value of [type, `${urn}${type}`, ` ${type.toUpperCase()} `]) {
+      assert.equal(
+        resolveOAuthConfig({ ...base, [name]: value })!.exchange.requestedTokenType,
+        type
+      );
+    }
+  }
+  for (const bad of ['id_token', `${urn}id_token`, `${urn}refresh_token`, 'at+jwt', 'toString']) {
+    assert.throws(
+      () => resolveOAuthConfig({ ...base, [name]: bad }),
+      /ARGOCD_TOKEN_EXCHANGE_REQUESTED_TOKEN_TYPE must be one of access_token, jwt/
     );
   }
 });
