@@ -4,34 +4,6 @@ export interface HttpResponse<T> {
   body: T;
 }
 
-// A non-2xx answer from ArgoCD. Thrown rather than returned, so a refused call
-// reaches the tool caller as an error instead of as an empty result.
-export class HttpError extends Error {
-  constructor(
-    public readonly status: number,
-    message: string
-  ) {
-    super(message);
-    this.name = 'HttpError';
-  }
-
-  static async from(response: Response): Promise<HttpError> {
-    let detail: string | undefined;
-    try {
-      const body = (await response.json()) as { message?: unknown; error?: unknown };
-      const text = typeof body?.message === 'string' ? body.message : body?.error;
-      if (typeof text === 'string' && text.trim()) detail = text.trim().slice(0, 500);
-    } catch {
-      // Not JSON (a proxy's HTML error page, an empty body): the status says enough.
-    }
-    return new HttpError(
-      response.status,
-      `ArgoCD answered ${response.status}${response.statusText ? ` ${response.statusText}` : ''}` +
-        (detail ? `: ${detail}` : '')
-    );
-  }
-}
-
 // Kubernetes object names (Application, AppProject and Pod names among them)
 // are DNS-1123 subdomains: lowercase letters, digits, '-' and '.', every
 // dot-separated label starting and ending with a letter or digit, and at most
@@ -57,6 +29,15 @@ export const pathSegment = (value: string): string => {
 };
 
 type SearchParams = Record<string, string | number | boolean | undefined | null> | null;
+
+export class ArgoCDHttpError extends Error {
+  constructor(
+    readonly status: number,
+    body?: string
+  ) {
+    super(body || `Argo CD returned HTTP ${status}`);
+  }
+}
 
 export type HttpClientOptions = {
   // Called once when ArgoCD answers 401, for a token to retry the request with.
@@ -124,11 +105,11 @@ export class HttpClient {
     return attempt();
   }
 
-  private async request<R>(
+  private async fetchResponse(
     url: string,
     params?: SearchParams,
     init?: RequestInit
-  ): Promise<HttpResponse<R>> {
+  ): Promise<Response> {
     const urlObject = this.absUrl(url);
     if (params) {
       Object.entries(params).forEach(([key, value]) => {
@@ -136,7 +117,19 @@ export class HttpClient {
       });
     }
     const response = await this.send(urlObject, init);
-    if (!response.ok) throw await HttpError.from(response);
+    if (!response.ok) {
+      const body = await response.text().catch(() => undefined);
+      throw new ArgoCDHttpError(response.status, body);
+    }
+    return response;
+  }
+
+  private async request<R>(
+    url: string,
+    params?: SearchParams,
+    init?: RequestInit
+  ): Promise<HttpResponse<R>> {
+    const response = await this.fetchResponse(url, params, init);
     const body = await response.json();
     return {
       status: response.status,
@@ -151,14 +144,7 @@ export class HttpClient {
     cb?: (chunk: R) => void,
     init?: RequestInit
   ) {
-    const urlObject = this.absUrl(url);
-    if (params) {
-      Object.entries(params).forEach(([key, value]) => {
-        urlObject.searchParams.set(key, value?.toString() || '');
-      });
-    }
-    const response = await this.send(urlObject, init);
-    if (!response.ok) throw await HttpError.from(response);
+    const response = await this.fetchResponse(url, params, init);
     const reader = response.body?.getReader();
     if (!reader) {
       throw new Error('response body is not readable');

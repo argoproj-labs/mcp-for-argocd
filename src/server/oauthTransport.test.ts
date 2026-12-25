@@ -537,7 +537,8 @@ test('does not retry forever when ArgoCD keeps rejecting', async (t) => {
 
   const result = await callTool(env, token, sessionId);
   assert.equal(result.rpc?.result?.isError, true, JSON.stringify(result.rpc));
-  assert.match(result.rpc?.result?.content?.[0]?.text, /ArgoCD answered 401/);
+  assert.equal(result.rpc?.result?._meta?.argocdHttpStatus, 401);
+  assert.equal(result.rpc?.result?.content?.[0]?.text, JSON.stringify({ error: 'denied' }));
   assert.equal(env.argocdRequests.length, 2);
   assert.equal(env.state.exchangeCount, 2);
 });

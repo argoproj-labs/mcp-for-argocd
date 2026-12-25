@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { HttpClient, HttpError, pathSegment } from './http.js';
+import { ArgoCDHttpError, HttpClient, pathSegment } from './http.js';
 import { ArgoCDClient } from './client.js';
 
 // The one-shot retry on 401 that lets a short-lived exchanged token be replaced.
@@ -75,7 +75,9 @@ test('a 401 is retried once with the token onUnauthorized returns', async () => 
 });
 
 const rejects401 = (error: unknown) =>
-  error instanceof HttpError && error.status === 401 && /ArgoCD answered 401/.test(error.message);
+  error instanceof ArgoCDHttpError &&
+  error.status === 401 &&
+  error.message === JSON.stringify({ error: 'unauthorized' });
 
 test('without onUnauthorized the 401 is thrown and nothing is retried', async () => {
   const client = new HttpClient(baseUrl, BAD);
@@ -178,9 +180,9 @@ test('a prefixed base URL is used on the wire', async () => {
 test('a non-2xx answer other than 401 is thrown with its message', async () => {
   const client = new HttpClient(baseUrl, GOOD);
   await assert.rejects(client.get('/missing'), (error: unknown) => {
-    assert.ok(error instanceof HttpError);
+    assert.ok(error instanceof ArgoCDHttpError);
     assert.equal(error.status, 404);
-    assert.match(error.message, /ArgoCD answered 404.*application not found/);
+    assert.match(error.message, /application not found/);
     return true;
   });
 });
