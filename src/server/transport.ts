@@ -179,13 +179,22 @@ export const connectHttpTransport = (
 
       const server = createServer({ ...credentials, tokenRegistry });
       await server.connect(transport);
+    } else if (sessionIdFromHeader) {
+      // Streamable HTTP spec: a session the server no longer knows is 404, so a
+      // client knows to start a new session with a fresh initialize request.
+      res.status(404).json({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: `Session not found: ${sessionIdFromHeader}` },
+        id: req.body?.id !== undefined ? req.body.id : null
+      });
+      return;
     } else {
-      const errorMsg = sessionIdFromHeader
-        ? `Invalid or expired session ID: ${sessionIdFromHeader}`
-        : 'Bad Request: Not an initialization request and no valid session ID provided.';
       res.status(400).json({
         jsonrpc: '2.0',
-        error: { code: -32000, message: errorMsg },
+        error: {
+          code: -32000,
+          message: 'Bad Request: Not an initialization request and no valid session ID provided.'
+        },
         id: req.body?.id !== undefined ? req.body.id : null
       });
       return;
@@ -200,8 +209,13 @@ export const connectHttpTransport = (
       return;
     }
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
-    if (!sessionId || !httpTransports[sessionId]) {
-      res.status(400).send('Invalid or missing session ID');
+    if (!sessionId) {
+      res.status(400).send('Missing session ID');
+      return;
+    }
+    if (!httpTransports[sessionId]) {
+      // Same 404 as POST so a client with a terminated session re-initializes.
+      res.status(404).send('Session not found');
       return;
     }
     await httpTransports[sessionId].handleRequest(req, res);

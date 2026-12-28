@@ -278,6 +278,36 @@ test('--json-response without --stateless is refused at startup', () => {
   );
 });
 
+test('an unknown MCP session ID is answered with 404, not 400', async () => {
+  const port = await freePort();
+  const previousToken = process.env.ARGOCD_API_TOKEN;
+  process.env.ARGOCD_API_TOKEN = 'fake-token';
+  const server = connectHttpTransport({ port, authToken: INBOUND_TOKEN });
+  await new Promise((resolve) => server.once('listening', resolve));
+  try {
+    const staleId = '00000000-0000-0000-0000-000000000000';
+    const toolsList = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+    for (const method of ['POST', 'GET', 'DELETE']) {
+      const res = await request(port, {
+        method,
+        headers: { ...authorized(port), 'mcp-session-id': staleId },
+        body: method === 'POST' ? toolsList : undefined
+      });
+      assert.equal(res.status, 404, `${method} /mcp with an unknown session ID is 404`);
+    }
+
+    // No session ID at all is still a malformed request, not a terminated session.
+    const noSessionPost = await request(port, { headers: authorized(port), body: toolsList });
+    assert.equal(noSessionPost.status, 400);
+    const noSessionGet = await request(port, { method: 'GET', headers: authorized(port) });
+    assert.equal(noSessionGet.status, 400);
+  } finally {
+    if (previousToken !== undefined) process.env.ARGOCD_API_TOKEN = previousToken;
+    else delete process.env.ARGOCD_API_TOKEN;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test('an absent or empty Host header is rejected, not treated as an allowed name', async () => {
   const { port, close } = await startTransport(connectHttpTransport);
   try {
